@@ -27,6 +27,7 @@ import { parseSimctlDevices } from "./domain/booth";
 import { androidSerial, iosBooted } from "./adapters/phone";
 import { seedSetup } from "./domain/laneSetup";
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { initLog, log } from "./log";
 import { startCacheProxy } from "./cacheProxy";
 import { watchState, snapshotGate, calmNow, nextCalm, normalizeCalm, type CalmMode, type WatchState } from "./domain/watch";
@@ -2328,6 +2329,21 @@ app.whenReady().then(async () => {
     const iconImg = nativeImage.createFromPath(path.join(__dirname, "../../assets/icon.png"));
     if (!iconImg.isEmpty() && app.dock) app.dock.setIcon(iconImg);
   } catch { /* non-fatal */ }
+  // Characters inherit this process's PATH. Started from Finder/launchd or a bare
+  // `sh -c`, macOS hands Electron only /usr/bin:/bin:/usr/sbin:/sbin — no Homebrew.
+  // 2026-11-30: the town came up that way, the org plugin's require-rtk hook could
+  // not see /opt/homebrew/bin/rtk and refused every Bash call in every lane.
+  // Add the usual tool folders here so a lane never depends on how the town started.
+  {
+    const home = homedir();
+    const want = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", `${home}/.local/bin`, `${home}/.cargo/bin`];
+    const have = (process.env.PATH || "").split(":").filter(Boolean);
+    const add = want.filter((d) => !have.includes(d) && existsSync(d));
+    if (add.length) {
+      process.env.PATH = [...have, ...add].join(":");
+      log("app", "PATH widened for lanes", { added: add });
+    }
+  }
   // Route every character's Claude traffic through the local caching proxy so
   // sub-agents get prompt caching (SDK bug #29966). Must be set before any
   // session spawns. Best-effort: if it fails, carry on without it.
