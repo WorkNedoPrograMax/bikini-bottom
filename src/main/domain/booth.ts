@@ -343,7 +343,11 @@ interface Door { holder: string | null; since: number; touchedAt: number; busy: 
 interface Waiting { id: string; want: PhoneKey | null; resolve: (g: Granted) => void }
 
 /** The switchboard: one door per phone, ONE line. A character holds at most one
- *  phone. claim(id, want): the held phone when it fits; else the first free
+ *  phone. ONE PHONE AT A TIME by default (Maksym, 2026-12-01: "only one at a
+ *  time"): while any character holds a phone, every other door stays shut too,
+ *  so the town never runs the simulator and the emulator together; a request
+ *  that names no phone gets the `prefer`red one (the awake phone — no boot).
+ *  `oneAtATime: false` restores a door per phone working side by side. claim(id, want): the held phone when it fits; else the first free
  *  phone in preference order (or the one wanted); else a place in the line,
  *  served first-come-first-served by whichever fitting door frees first. The
  *  holder keeps a phone while a phone command runs and for `graceSec` after
@@ -355,11 +359,32 @@ export class Switchboard {
   private readonly graceMs: number;
   private readonly maxHoldMs: number;
   private released: BoardRelease[] = []; // what the last operation let go (for the caller's log)
+  private readonly single: boolean;
+  private readonly prefer: () => PhoneKey | null;
 
-  constructor(public readonly phones: readonly PhoneKey[], opts: { graceSec?: number; maxHoldMin?: number } = {}, private now: () => number = Date.now) {
+  constructor(public readonly phones: readonly PhoneKey[], opts: { graceSec?: number; maxHoldMin?: number; oneAtATime?: boolean; prefer?: () => PhoneKey | null } = {}, private now: () => number = Date.now) {
     for (const k of phones) this.doors.set(k, { holder: null, since: 0, touchedAt: 0, busy: 0 });
     this.graceMs = (opts.graceSec ?? DEFAULT_GRACE_SEC) * 1000;
     this.maxHoldMs = (opts.maxHoldMin ?? DEFAULT_MAX_HOLD_MIN) * 60_000;
+    this.single = opts.oneAtATime ?? true;
+    this.prefer = opts.prefer ?? (() => null);
+  }
+
+  /** Is door `k` open to `id`? Free, and — one at a time — no OTHER character
+   *  holds any phone (the character's own held phone is handed back on a switch). */
+  private open(k: PhoneKey, id: string): boolean {
+    const d = this.doors.get(k);
+    if (!d || d.holder) return false;
+    if (!this.single) return true;
+    for (const o of this.doors.values()) if (o.holder && o.holder !== id) return false;
+    return true;
+  }
+
+  /** The phones in the order a no-preference request tries them: the preferred
+   *  (awake) one first, then the town's preference order. */
+  private order(): PhoneKey[] {
+    const p = this.prefer();
+    return p && this.phones.includes(p) ? [p, ...this.phones.filter((k) => k !== p)] : [...this.phones];
   }
 
   /** The phone this character holds, or null. */
@@ -375,10 +400,9 @@ export class Switchboard {
   claim(id: string, want: PhoneKey | null): Promise<Granted> {
     const held = this.holding(id);
     if (held && (want === null || want === held)) return Promise.resolve({ r: "ok", phone: held });
-    const candidates = want ? [want] : this.phones;
+    const candidates = want ? [want] : this.order();
     for (const k of candidates) {
-      const d = this.doors.get(k);
-      if (d && !d.holder) { this.take(k, id); return Promise.resolve({ r: "ok", phone: k }); }
+      if (this.open(k, id)) { this.take(k, id); return Promise.resolve({ r: "ok", phone: k }); }
     }
     return new Promise((resolve) => this.line.push({ id, want, resolve }));
   }
@@ -418,7 +442,8 @@ export class Switchboard {
       if (!d.holder) continue;
       const id = d.holder;
       if (now - d.since >= this.maxHoldMs) { out.push(...this.release(id, "maxHold")); continue; }
-      const wanted = this.line.some((w) => w.want === null || w.want === k);
+      // One at a time: anyone waiting is waiting for THIS holder, whatever phone they want.
+      const wanted = this.single ? this.line.length > 0 : this.line.some((w) => w.want === null || w.want === k);
       if (wanted && d.busy === 0 && now - d.touchedAt >= this.graceMs) out.push(...this.release(id, "grace"));
     }
     return out;
@@ -443,6 +468,19 @@ export class Switchboard {
   /** A door just freed: serve the first in line who can use it, and every other
    *  waiting call of that same character that fits (parallel tool calls). */
   private fill(k: PhoneKey): void {
+    if (this.single) {
+      // One at a time: serve the line only once NO phone is held, the first in
+      // line getting the phone it asked for (or the preferred one).
+      if ([...this.doors.values()].some((d) => d.holder)) return;
+      const head = this.line[0];
+      if (!head) return;
+      const phone = head.want ?? this.order()[0];
+      this.take(phone, head.id);
+      const mine = this.line.filter((w) => w.id === head.id && (w.want === null || w.want === phone));
+      this.line = this.line.filter((w) => !mine.includes(w));
+      for (const w of mine) w.resolve({ r: "ok", phone });
+      return;
+    }
     const i = this.line.findIndex((w) => w.want === null || w.want === k);
     if (i < 0) return;
     const first = this.line[i];

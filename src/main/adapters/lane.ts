@@ -25,7 +25,7 @@ const NOTEBOOK_NOTE = " MAKSYM'S NOTEBOOK: the moment you move a ticket to Code 
 import { shouldLand, type Landing, type DeviceSpec } from "../config/townProfile";
 import { setupNote, setupActivity, type LaneSetup, type SetupReport } from "../domain/laneSetup";
 import { runSetup, setupDue, loadReport } from "./laneSetup";
-import { Switchboard, Bedtime, boothStep, phoneMatch, phoneTarget, FORBIDDEN_REASON, LEFT_REASON, DEFAULT_MAX_HOLD_MIN, DEFAULT_SLEEP_AFTER_MIN, type PhoneKey } from "../domain/booth";
+import { Switchboard, Bedtime, PHONE_ORDER, boothStep, phoneMatch, phoneTarget, FORBIDDEN_REASON, LEFT_REASON, DEFAULT_MAX_HOLD_MIN, DEFAULT_SLEEP_AFTER_MIN, type PhoneKey } from "../domain/booth";
 import { wakeAndroid, wakeIos, sleepAndroid, sleepIos, androidSerial } from "./phone";
 import { isStrayWorktree, STRAY_WORKTREE_REASON, STAY_IN_LANE_NOTE } from "../domain/stayInLane";
 import { reviewOnlyRefusal, postReviewArgs, REVIEW_ONLY_REASON, REVIEW_ONLY_NOTE } from "../domain/reviewOnly";
@@ -632,7 +632,8 @@ export class LaneManager {
     private notebook: NotebookSupport | null = null
   ) {
     this.sessionsFile = path.join(projectPath, ".bikini", "sessions.json");
-    this.board = new Switchboard(this.phoneKeys(), { graceSec: device?.graceSec, maxHoldMin: device?.maxHoldMin });
+    // One phone at a time (Maksym, 2026-12-01): a request naming no phone gets the awake one.
+    this.board = new Switchboard(this.phoneKeys(), { graceSec: device?.graceSec, maxHoldMin: device?.maxHoldMin, prefer: () => PHONE_ORDER.find((k) => this.bedtime?.isAwake(k)) ?? null });
     this.bedtime = new Bedtime(device?.sleepAfterMin);
     if (fuelOpts.fuelFile) {
       try {
@@ -734,13 +735,13 @@ export class LaneManager {
     }, NAP_TICK_MS);
     this.napTicker.unref?.();
   }
-  private async putToSleep(k: PhoneKey): Promise<void> {
+  private async putToSleep(k: PhoneKey, why?: string): Promise<void> {
     const spec = this.specFor(k);
     if (!spec || this.napping.has(k)) return;
     this.napping.add(k);
     const mins = this.device?.sleepAfterMin ?? DEFAULT_SLEEP_AFTER_MIN;
     try {
-      log("booth", `the ${spec.name} sat unused for ${mins} min — putting it to sleep`, { phone: k, id: spec.id });
+      log("booth", `the ${spec.name} ${why ?? `sat unused for ${mins} min`} — putting it to sleep`, { phone: k, id: spec.id });
       const r = k === "android" ? await sleepAndroid(spec.id) : await sleepIos(spec.id);
       if (r.ok) { this.setPhoneOn(k, false); log("booth", `the ${spec.name} is asleep`, { phone: k, detail: r.detail }); }
       else { this.bedtime.awake(k); log("booth", `the ${spec.name} stays up — trying again in ${mins} min`, { phone: k, detail: r.detail }); }
@@ -763,6 +764,10 @@ export class LaneManager {
    *  it is awake; else a one-line reason the command must not run. */
   private async ensurePhone(id: CharacterId, l: Lane, k: PhoneKey, spec: DeviceSpec): Promise<string | null> {
     const kind = k === "android" ? "emulator" : "simulator";
+    // One phone at a time: the other phone goes to sleep before this one wakes
+    // (the switchboard guarantees nobody holds it now).
+    const other: PhoneKey = k === "ios" ? "android" : "ios";
+    if (this.bedtime.isAwake(other) && this.specFor(other)) await this.putToSleep(other, "is not the phone in use (one phone at a time)");
     l.activity = `waking the ${spec.name}…`; this.onChange();
     log("booth", `${id} needs the ${k === "android" ? "Android phone" : "iPhone"}`, { id: spec.id });
     const r = k === "android" ? await wakeAndroid(spec.id) : await wakeIos(spec.id);
@@ -2516,7 +2521,9 @@ export class LaneManager {
                     this.clearWatchdog(l);
                     log("booth", `${id} wants a phone`, { want, bound, doors: this.board.view().doors.map((d) => `${d.phone}:${d.holder ?? "-"}`), queue: this.board.view().queue });
                     this.onChange();
-                    const g = await this.board.claim(id, bound ? want : null);
+                    // One phone at a time: ask for the phone the command names (bound
+                    // or not) — no other phone is ever free to re-aim it at.
+                    const g = await this.board.claim(id, want);
                     this.armBoothTicker();
                     if (g.r === "left") { l.booth = null; l.phone = null; return DENY_LEFT; }
                     granted = g.phone;

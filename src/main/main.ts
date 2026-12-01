@@ -2,7 +2,7 @@
 // the app config, First Run, and derives the snapshot pushed to the renderer.
 // The renderer never touches fs/git/SDK; it renders what it's handed (AD-4).
 
-import { app, BrowserWindow, ipcMain, dialog, Notification, nativeImage, powerSaveBlocker, shell } from "electron";
+import { app, BrowserWindow, ipcMain, dialog, Notification, nativeImage, shell } from "electron";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { EventLog } from "./domain/eventLog";
@@ -1697,21 +1697,14 @@ function toast(text: string): void {
 // instead of leaving a "calling" icon until you reopen (Maksym's report).
 function onLaneChange(): void {
   void markSeenIfWatching();
-  updateSleepBlocker();
   pushSnapshot();
 }
 
-// Keep the Mac awake the ENTIRE time Bikini Bottom is running — not just when a
-// character is working — so the app can always reach you on Telegram (answer a
-// question, take a new job, push an update) even while you're away and idle.
-// "prevent-app-suspension" keeps the SYSTEM awake but still lets the DISPLAY
-// sleep to save power. Released automatically when the app quits.
-let sleepBlockerId: number | null = null;
-function updateSleepBlocker(): void {
-  if (sleepBlockerId !== null && powerSaveBlocker.isStarted(sleepBlockerId)) return;
-  sleepBlockerId = powerSaveBlocker.start("prevent-app-suspension");
-  log("app", "sleep blocker ON — staying awake the whole time Bikini Bottom runs");
-}
+// The town never holds the Mac awake (Maksym, 2026-12-01: "let biki sleep as
+// well so it doesn't block sleep on mac anymore"). It used to keep the system
+// awake for as long as it ran, for Telegram reachability, which on battery kept
+// Docker, the phones and every lane burning power while the Mac sat idle. The
+// Mac now idle-sleeps as usual; Telegram and the lanes pick up again on wake.
 
 async function markSeenIfWatching(): Promise<void> {
   if (!projectLog || openWindowId == null || !win || !win.isVisible()) return;
@@ -2436,7 +2429,6 @@ app.whenReady().then(async () => {
     if (clicks.length) pointer.debugClicks(clicks, process.env.BIKINI_POINT_PREVIEW ?? null,
       process.env.BIKINI_POINT_SEND === "1" ? (id, notes) => void handleIntent({ type: "sendPicks", characterId: id, notes }) : null);
   }
-  updateSleepBlocker(); // keep the Mac awake for the whole run (Telegram reachability)
   startTelegram(); // phone remote control, if a token+chat are configured
   // Clicking the dock icon re-opens the (hidden) town — same running session.
   app.on("activate", () => { if (winAlive()) win!.show(); else void createWindow(); });

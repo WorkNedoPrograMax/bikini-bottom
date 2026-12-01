@@ -207,10 +207,10 @@ ok(eq(phoneTarget("Bash", { command: "maestro test x.yaml" }, { ios: ID }), null
 ok(eq(phoneTarget("Bash", { command: "maestro test x.yaml" }, { android: AVD }), "android", true), "a one-phone (Android) town: everything is the Android phone");
 ok(PHONE_ORDER[0] === "ios" && PHONE_ORDER[1] === "android", "preference order: iPhone first");
 
-console.log("Switchboard — a door per phone, ONE line, iPhone first:");
+console.log("Switchboard (oneAtATime: false) — a door per phone, ONE line, iPhone first:");
 let T = 2_000_000;
 const nowB = () => T;
-const sb = new Switchboard(["ios", "android"], { graceSec: 600, maxHoldMin: 30 }, nowB);
+const sb = new Switchboard(["ios", "android"], { graceSec: 600, maxHoldMin: 30, oneAtATime: false }, nowB);
 const got = {};
 const want = (id, w) => { got[id] = "pending"; return sb.claim(id, w).then((g) => { got[id] = g.r === "ok" ? g.phone : "left"; }); };
 ok(sb.isEmpty() && sb.view().doors.length === 2, "starts empty with two doors");
@@ -265,7 +265,7 @@ ok(got.krabs === "left" && sb.view().queue.length === 0, "abandon(krabs) → 'le
 sb.release("bob"); sb.release("squid");
 ok(sb.isEmpty(), "everyone hung up → empty");
 // Parallel tool calls from one character resolve together on one door.
-const sb2 = new Switchboard(["ios", "android"], {}, nowB);
+const sb2 = new Switchboard(["ios", "android"], { oneAtATime: false }, nowB);
 await sb2.claim("squid", null); await sb2.claim("pat", null);
 const q1 = sb2.claim("bob", null), q2 = sb2.claim("bob", null);
 sb2.release("squid");
@@ -279,6 +279,38 @@ await tick();
 ok(r3 === "pending", "one phone: the second comer waits");
 sb3.release("squid"); await tick();
 ok(r3 === "ios", "…and gets it when the holder hangs up");
+
+console.log("Switchboard — ONE phone at a time, the default (Maksym, 2026-12-01):");
+let awakeNow = null;
+const one = new Switchboard(["ios", "android"], { graceSec: 600, maxHoldMin: 30, prefer: () => awakeNow }, nowB);
+const got1 = {};
+const want1 = (id, w) => { got1[id] = "pending"; return one.claim(id, w).then((g) => { got1[id] = g.r === "ok" ? g.phone : "left"; }); };
+await want1("squid", null);
+ok(got1.squid === "ios", "first comer, nothing awake → the iPhone");
+want1("pat", null); await tick();
+ok(got1.pat === "pending" && one.view().doors[1].holder === null, "iPhone held → pat waits; the Android door stays shut (never a second phone)");
+want1("bob", "android"); await tick();
+ok(got1.bob === "pending", "a bound Android request waits too while the iPhone is held");
+await want1("squid", "android");
+ok(got1.squid === "android" && one.holding("squid") === "android" && one.view().doors[0].holder === null, "the holder itself may switch phones: it hands the iPhone back");
+ok(got1.pat === "pending" && got1.bob === "pending", "…and the line still waits: one phone held shuts every door");
+awakeNow = "android";
+one.release("squid"); await tick();
+ok(got1.pat === "android" && got1.bob === "pending", "squid hangs up → pat (first in line, no preference) gets the AWAKE phone (Android), not a fresh iPhone boot");
+one.abandon("bob"); await tick();
+want1("bob", "ios"); await tick();
+ok(got1.bob === "pending", "bob now waits for the iPhone while pat holds Android");
+T += 601_000;
+const rOne = one.settle(T); await tick();
+ok(rOne.length === 1 && rOne[0].id === "pat" && rOne[0].reason === "grace" && got1.bob === "ios", "pat quiet past the grace → let go even though bob wants the OTHER phone (every waiter waits on the one holder) → bob gets the iPhone");
+one.release("bob");
+ok(one.isEmpty(), "everyone hung up → empty");
+const def = new Switchboard(["ios", "android"], {}, nowB);
+await def.claim("a", null); let dr = "pending"; def.claim("b", null).then((g) => { dr = g.phone; });
+await tick();
+ok(dr === "pending", "no options → one phone at a time is the default");
+def.release("a"); await tick();
+ok(dr === "ios", "…and b gets a phone when a hangs up");
 
 console.log("Bedtime — a phone nobody holds for 10 min goes back to sleep (Maksym, 2026-10-21):");
 let N = 5_000_000;
