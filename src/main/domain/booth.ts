@@ -183,6 +183,34 @@ export function wantsAndroid(toolName: string, toolInput: Record<string, unknown
   return false;
 }
 
+// Quiet while testing (2026-12-02, Maksym: "wtf again" — three phone runs in a day
+// failed with the Mac at load 20–72 on 8 cores: the iPhone test driver never came
+// up, the Android link dropped mid-run, the app's start screen covered the test).
+// While one character's phone command RUNS, another character's HEAVY command
+// waits before it starts (capped, see QUIET_MAX_MIN in the lane). Heavy = whole
+// test suites, app builds, code generation, backend test runs; everything else
+// (read, edit, git, analyze, one-file greps) never waits.
+const HEAVY_TOOLS = new Set(["gradlew", "gradle", "pytest", "xcodebuild"]);
+const PY_RUNNERS = new Set(["poetry", "uv", "python", "python3", "pipenv"]);
+export const QUIET_MAX_MIN = 15;
+
+/** Is this tool call a heavy job that should wait while someone tests on a phone? Pure. */
+export function heavyCommand(toolName: string, toolInput: Record<string, unknown> | null | undefined): boolean {
+  if (toolName !== "Bash") return false;
+  for (const seg of commandSegments(String((toolInput || {}).command ?? ""))) {
+    const bin = seg[0];
+    if (seg.some((t) => basename(t) === "pre_push.sh" || t === "build_runner")) return true;
+    if (HEAVY_TOOLS.has(bin)) return true;
+    if (PY_RUNNERS.has(bin) && seg.includes("pytest")) return true;
+    if (bin === "flutter" || bin === "dart") {
+      const sub = subcommand(seg, new Set(["-d", "--device-id", "--flavor", "-t", "--target"]));
+      if (sub === "test" || sub === "build") return true;
+    }
+    if (bin === "make" && seg.slice(1).some((t) => t === "test" || t === "check")) return true;
+  }
+  return false;
+}
+
 /** The FIRST step of the PreToolUse hook, before the permission gate — kept pure
  *  so the check script can prove the order: the booth check runs BEFORE the
  *  bypass allow, so bypass mode still refuses forbidden commands and still queues
@@ -405,6 +433,12 @@ export class Switchboard {
       if (this.open(k, id)) { this.take(k, id); return Promise.resolve({ r: "ok", phone: k }); }
     }
     return new Promise((resolve) => this.line.push({ id, want, resolve }));
+  }
+
+  /** Who is running a phone command right now (not merely holding a phone), or null. */
+  testing(): string | null {
+    for (const d of this.doors.values()) if (d.holder && d.busy > 0) return d.holder;
+    return null;
   }
 
   /** A phone command of the holder is starting (the grace clock waits for it). */

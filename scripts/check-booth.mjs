@@ -3,7 +3,7 @@
 // after `npm run build`:  node scripts/check-booth.mjs
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
-const { phoneMatch, boothStep, wantsAndroid, Booth, Switchboard, Bedtime, phoneTarget, PHONE_ORDER, parseSimctlDevices, commandSegments, FORBIDDEN_REASON, DEFAULT_GRACE_SEC, DEFAULT_MAX_HOLD_MIN, DEFAULT_SLEEP_AFTER_MIN } = require("../dist/main/domain/booth.js");
+const { phoneMatch, boothStep, heavyCommand, QUIET_MAX_MIN, wantsAndroid, Booth, Switchboard, Bedtime, phoneTarget, PHONE_ORDER, parseSimctlDevices, commandSegments, FORBIDDEN_REASON, DEFAULT_GRACE_SEC, DEFAULT_MAX_HOLD_MIN, DEFAULT_SLEEP_AFTER_MIN } = require("../dist/main/domain/booth.js");
 const { normalizeProfile, seedProfile, serializeProfile, normalizeDevice } = require("../dist/main/config/townProfile.js");
 const { emptyTown, fold } = require("../dist/main/domain/snapshot.js");
 
@@ -334,6 +334,32 @@ bt.awake("ios"); N += 60_000;
 ok(bt.due(none, N).length === 0 && bt.isAwake("ios"), "woken again → a fresh clock");
 ok(new Bedtime(undefined, () => N).due(none, N).length === 0, "no setting → the default (10 min) and no phones awake");
 ok(normalizeDevice({ kind: "ios-simulator", id: ID, name: "iPhone 17", sleepAfterMin: 25 }).sleepAfterMin === 25 && normalizeDevice({ kind: "ios-simulator", id: ID, name: "iPhone 17", sleepAfterMin: 0 }).sleepAfterMin === undefined && normalizeDevice({ kind: "ios-simulator", id: ID, name: "iPhone 17" }).sleepAfterMin === undefined, "town.json sleepAfterMin is kept when positive, dropped otherwise (the default is 10)");
+
+console.log("quiet while testing — which commands wait while another character tests on a phone:");
+const heavy = (command) => heavyCommand("Bash", { command });
+ok(heavy("fvm flutter test") && heavy("flutter test test/features/today/") && heavy("cd app && flutter test --coverage"), "flutter test (unit suite, any wrapper) → heavy");
+ok(heavy("./scripts/hooks/pre_push.sh --affected > run.log 2>&1") && heavy("bash scripts/hooks/pre_push.sh"), "pre_push.sh (the repo's suite) → heavy");
+ok(heavy("fvm flutter build ios --simulator --flavor dev") && heavy("flutter build apk --debug"), "flutter build → heavy");
+ok(heavy("dart run build_runner build -d") && heavy("fvm flutter pub run build_runner build"), "build_runner → heavy");
+ok(heavy("./gradlew assembleDebug") && heavy("xcodebuild -workspace Runner.xcworkspace build"), "gradlew / xcodebuild → heavy");
+ok(heavy("poetry run pytest -q") && heavy("pytest tests/") && heavy("python3 -m pytest"), "backend pytest (bare, poetry, python -m) → heavy");
+ok(heavy("make test") && !heavy("make lint"), "make test → heavy; make lint → not");
+ok(!heavy("flutter analyze") && !heavy("git status && git diff --stat") && !heavy("grep -rn pytest docs/") && !heavy("dart format lib"), "analyze / git / a grep that mentions pytest / format → never wait");
+ok(!heavyCommand("Read", { file_path: "x" }) && !heavyCommand("Edit", {}), "non-Bash tools → never wait");
+ok(QUIET_MAX_MIN === 15, "the wait is capped at 15 min, then the command runs anyway");
+{
+  let N = 0;
+  const sb = new Switchboard(["ios", "android"], {}, () => N);
+  ok(sb.testing() === null, "nobody holds a phone → nobody is testing");
+  sb.claim("bob", "ios");
+  ok(sb.testing() === null, "holding a phone between commands is NOT testing (others' heavy work goes)");
+  sb.begin("bob");
+  ok(sb.testing() === "bob", "a phone command running → bob is testing (others' heavy work waits)");
+  sb.touch("bob");
+  ok(sb.testing() === null, "the phone command finished → quiet is over");
+  sb.begin("bob"); sb.release("bob");
+  ok(sb.testing() === null, "hanging up mid-command clears it (a stuck count never outlives the hold)");
+}
 
 console.log(fails ? `\n${fails} CHECK(S) FAILED` : "\nall checks passed");
 process.exit(fails ? 1 : 0);

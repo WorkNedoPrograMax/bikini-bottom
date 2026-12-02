@@ -25,7 +25,7 @@ const NOTEBOOK_NOTE = " MAKSYM'S NOTEBOOK: the moment you move a ticket to Code 
 import { shouldLand, type Landing, type DeviceSpec } from "../config/townProfile";
 import { setupNote, setupActivity, type LaneSetup, type SetupReport } from "../domain/laneSetup";
 import { runSetup, setupDue, loadReport } from "./laneSetup";
-import { Switchboard, Bedtime, PHONE_ORDER, boothStep, phoneMatch, phoneTarget, FORBIDDEN_REASON, LEFT_REASON, DEFAULT_MAX_HOLD_MIN, DEFAULT_SLEEP_AFTER_MIN, type PhoneKey } from "../domain/booth";
+import { Switchboard, Bedtime, PHONE_ORDER, boothStep, heavyCommand, QUIET_MAX_MIN, phoneMatch, phoneTarget, FORBIDDEN_REASON, LEFT_REASON, DEFAULT_MAX_HOLD_MIN, DEFAULT_SLEEP_AFTER_MIN, type PhoneKey } from "../domain/booth";
 import { wakeAndroid, wakeIos, sleepAndroid, sleepIos, androidSerial } from "./phone";
 import { isStrayWorktree, STRAY_WORKTREE_REASON, STAY_IN_LANE_NOTE } from "../domain/stayInLane";
 import { reviewOnlyRefusal, postReviewArgs, REVIEW_ONLY_REASON, REVIEW_ONLY_NOTE } from "../domain/reviewOnly";
@@ -591,6 +591,12 @@ export interface NotebookSupport {
   statusOf(key: string): Promise<string | null>;
 }
 
+/** Every town's lane manager in this app — so "quiet while testing" sees a phone
+ *  test in ANY town (the backend town's pytest loads the same Mac). */
+const MANAGERS = new Set<LaneManager>();
+/** How often a waiting heavy command looks again. */
+const QUIET_POLL_MS = 5_000;
+
 export class LaneManager {
   private lanes = new Map<CharacterId, Lane>();
   /** The engine's query(); a check swaps in a scripted stand-in to drive a
@@ -634,6 +640,7 @@ export class LaneManager {
     this.sessionsFile = path.join(projectPath, ".bikini", "sessions.json");
     // One phone at a time (Maksym, 2026-12-01): a request naming no phone gets the awake one.
     this.board = new Switchboard(this.phoneKeys(), { graceSec: device?.graceSec, maxHoldMin: device?.maxHoldMin, prefer: () => PHONE_ORDER.find((k) => this.bedtime?.isAwake(k)) ?? null });
+    MANAGERS.add(this);
     this.bedtime = new Bedtime(device?.sleepAfterMin);
     if (fuelOpts.fuelFile) {
       try {
@@ -796,6 +803,33 @@ export class LaneManager {
     for (const r of rel) log("booth", `${id} hung up the ${r.phone}`, { queue: this.board.view().queue });
     if (rel.length) this.onChange(); // whoever was next may have stepped in
     if (l.booth !== null || l.phone !== null) { l.booth = null; l.phone = null; this.onChange(); }
+  }
+  /** Who is running a phone command right now in any town, other than this
+   *  character itself (display name), or null. */
+  private phoneTestElsewhere(id: CharacterId): string | null {
+    for (const m of MANAGERS) {
+      const t = m.board.testing();
+      if (t && !(m === this && t === id)) return t;
+    }
+    return null;
+  }
+  /** Quiet while testing (domain/booth.ts heavyCommand): hold a heavy command
+   *  until no other character is running a phone command, at most QUIET_MAX_MIN,
+   *  or until the job ends. Then it runs as asked — never refused. */
+  private async waitForQuiet(id: CharacterId, l: Lane): Promise<void> {
+    let tester = this.phoneTestElsewhere(id);
+    if (!tester) return;
+    const t0 = Date.now(), prev = l.activity;
+    log("booth", `${id} holds a heavy command while ${tester} tests on a phone`);
+    this.clearWatchdog(l);
+    while (tester && Date.now() - t0 < QUIET_MAX_MIN * 60_000 && !l.abort?.signal.aborted) {
+      l.activity = `waiting — ${tester} is testing on the phone…`; this.onChange();
+      await new Promise((r) => setTimeout(r, QUIET_POLL_MS));
+      tester = this.phoneTestElsewhere(id);
+    }
+    log("booth", `${id} heavy command goes after ${Math.round((Date.now() - t0) / 1000)} s`, { stillTesting: tester });
+    l.activity = prev; this.onChange();
+    if (l.working) this.armWatchdog(id);
   }
   /** Start the switchboard's clock on the first claim; it clears itself once
    *  the booth is empty. Each tick: settle, and on a release drop that lane's
@@ -2503,6 +2537,7 @@ export class LaneManager {
                   return DENY_PHONE;
                 }
                 const phone = step === "phone";
+                if (!phone && heavyCommand(toolName, ti)) await this.waitForQuiet(id, l);
                 if (phone) {
                   // The switchboard: which phone does this command want, and is
                   // it bound to it? iPhone first when free, else Android, else
