@@ -23,7 +23,7 @@ import { parseNotebook, notePending, addLine, setCopied, stopVerdict, uncopiedCo
 import { PointerManager } from "./adapters/pointer/manager";
 import { TerminalManager, listClaudeSessions } from "./adapters/terminal";
 import { defaultName, loadProfile, seedProfile, serializeProfile, profilePath, laneAdoption, townTabsFor, type TownProfile, type DeviceSpec } from "./config/townProfile";
-import { parseSimctlDevices } from "./domain/booth";
+import { parseSimctlDevices, replacementSim } from "./domain/booth";
 import { androidSerial, iosBooted } from "./adapters/phone";
 import { seedSetup } from "./domain/laneSetup";
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
@@ -126,6 +126,18 @@ async function openTown(projectPath: string): Promise<Town> {
       writeFileSync(profilePath(projectPath), serializeProfile(profile), "utf8");
       log("town", "profile seeded", { projectPath, name: profile.name, lanes: Object.keys(profile.lanes || {}) });
     } catch (e) { log("town", "profile could not be written — using the seed in memory", { projectPath, error: String(e) }); }
+  }
+  // The iPhone the profile names may be gone (Xcode replaced the simulators):
+  // switch to the same-named one and save it, so phone jobs don't all fail
+  // with "Invalid device" until someone edits town.json by hand.
+  if (profile.device?.kind === "ios-simulator") {
+    const swap = replacementSim(profile.device, (await listSimulators()) || []);
+    if (swap) {
+      log("booth", "saved iphone is gone — using the same-named simulator", { old: profile.device.id, new: swap.id, name: swap.name, os: swap.os });
+      profile.device = { ...profile.device, id: swap.id };
+      try { writeFileSync(profilePath(projectPath), serializeProfile(profile), "utf8"); }
+      catch (e) { log("booth", "new iphone id could not be saved — using it for this run only", { error: String(e) }); }
+    }
   }
   const townLog = new EventLog(path.join(projectPath, ".bikini"));
   await townLog.load();

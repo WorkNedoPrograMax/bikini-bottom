@@ -3,7 +3,7 @@
 // after `npm run build`:  node scripts/check-booth.mjs
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
-const { phoneMatch, boothStep, heavyCommand, QUIET_MAX_MIN, wantsAndroid, Booth, Switchboard, Bedtime, phoneTarget, PHONE_ORDER, parseSimctlDevices, commandSegments, FORBIDDEN_REASON, DEFAULT_GRACE_SEC, DEFAULT_MAX_HOLD_MIN, DEFAULT_SLEEP_AFTER_MIN } = require("../dist/main/domain/booth.js");
+const { phoneMatch, boothStep, heavyCommand, QUIET_MAX_MIN, wantsAndroid, Booth, Switchboard, Bedtime, phoneTarget, PHONE_ORDER, parseSimctlDevices, replacementSim, commandSegments, FORBIDDEN_REASON, DEFAULT_GRACE_SEC, DEFAULT_MAX_HOLD_MIN, DEFAULT_SLEEP_AFTER_MIN } = require("../dist/main/domain/booth.js");
 const { normalizeProfile, seedProfile, serializeProfile, normalizeDevice } = require("../dist/main/config/townProfile.js");
 const { emptyTown, fold } = require("../dist/main/domain/snapshot.js");
 
@@ -11,6 +11,20 @@ let fails = 0;
 const ok = (cond, msg) => { if (!cond) { fails++; console.log("  ✗", msg); } else console.log("  ✓", msg); };
 const ID = "5DAAE89E-981D-4A6E-83B8-A610AF8779A3";
 const bash = (command) => phoneMatch("Bash", { command }, ID);
+
+console.log("replacementSim — the saved iPhone vanished (Xcode update):");
+{
+  const sims = [
+    { id: "OLD-17", name: "iPhone 17", os: "iOS 26.3", booted: false },
+    { id: "NEW-17", name: "iPhone 17", os: "iOS 27.2", booted: false },
+    { id: "PRO-18", name: "iPhone 18 Pro", os: "iOS 27.2", booted: true },
+  ];
+  const gone = { id: "55867F9A", name: "iPhone 17" };
+  ok(replacementSim(gone, sims)?.id === "NEW-17", "missing id → same name, newest iOS (not the booted 18 Pro)");
+  ok(replacementSim({ id: "OLD-17", name: "iPhone 17" }, sims) === null, "saved id still exists → keep it");
+  ok(replacementSim(gone, []) === null, "simctl gave nothing → never rewrite");
+  ok(replacementSim({ id: "X", name: "iPhone 9" }, sims) === null, "no same-named simulator → no guess");
+}
 
 console.log("phoneMatch — Bash commands that USE the phone (queue for it):");
 ok(bash("maestro test .maestro/login.yaml") === "phone", "maestro test → phone");

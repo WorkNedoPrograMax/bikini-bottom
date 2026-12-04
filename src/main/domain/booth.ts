@@ -570,6 +570,19 @@ export interface SimDevice { id: string; name: string; os: string; booted: boole
 
 /** Turn `xcrun simctl list devices available -j` into picker lines, booted
  *  first, then by name. Never throws (bad JSON → []). */
+/** The town's saved iPhone is gone from this Mac (an Xcode update replaces the
+ *  simulators and gives them new ids — 2026-12-03 every iPhone job hit
+ *  "Invalid device"). Pick the simulator with the same name, newest iOS first.
+ *  Null when the saved one still exists, when the list is empty (simctl failed:
+ *  never rewrite on no information), or when no simulator has that name. */
+export function replacementSim(saved: { id: string; name: string }, sims: SimDevice[]): SimDevice | null {
+  if (!sims.length || sims.some((d) => d.id === saved.id)) return null;
+  const ver = (os: string) => (/(\d+)\.(\d+)/.exec(os) || [, "0", "0"]).slice(1).map(Number);
+  const same = sims.filter((d) => d.name === saved.name)
+    .sort((a, b) => { const [x1, x2] = ver(a.os), [y1, y2] = ver(b.os); return y1 - x1 || y2 - x2; });
+  return same[0] ?? null;
+}
+
 export function parseSimctlDevices(json: string): SimDevice[] {
   let parsed: any;
   try { parsed = JSON.parse(json); } catch { return []; }
