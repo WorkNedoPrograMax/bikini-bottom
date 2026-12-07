@@ -19,6 +19,20 @@ import { clearStrayApiKey } from "./claude";
 import { normalizeResetsAt, parseLimitText, fmtClock, isAckOnly, foldFuel, fuelWarnDue, sanitizeStatus, statusAccepted, fallbackNote } from "./guards";
 import { jiraMoveOf, jiraTransitionsOf, reachedReview, sentenceCheck, nudgeText, bubbleText } from "../domain/notebook";
 import { cardCheck, CARD_HOW, type ShowTellCard } from "../domain/showTell";
+import { askVerdict, AskTally, ASK_ABOUT, ASK_BUDGET_NOTE, ASK_DAILY_LIMIT } from "../domain/askBudget";
+
+// Fewer questions (2026-12-07): ONE tally for every lane of every town in this
+// app, kept beside fuel.json so a relaunch does not reset the day.
+const ASK_TALLY = new AskTally();
+let askTallyFile: string | null = null;
+function loadAskTally(fuelFile: string): void {
+  if (askTallyFile) return;
+  askTallyFile = path.join(path.dirname(fuelFile), "asks-today.json");
+  try { ASK_TALLY.load(JSON.parse(readFileSync(askTallyFile, "utf8"))); } catch { /* first run */ }
+}
+function saveAskTally(): void {
+  if (askTallyFile) void fs.writeFile(askTallyFile, JSON.stringify(ASK_TALLY.save()), "utf8").catch(() => {});
+}
 
 // The Notebook, as the character hears it (2026-11-10). Maksym copies one
 // sentence per finished ticket into a paper notebook so the work stays his.
@@ -644,6 +658,7 @@ export class LaneManager {
     this.board = new Switchboard(this.phoneKeys(), { graceSec: device?.graceSec, maxHoldMin: device?.maxHoldMin, prefer: () => PHONE_ORDER.find((k) => this.bedtime?.isAwake(k)) ?? null });
     MANAGERS.add(this);
     this.bedtime = new Bedtime(device?.sleepAfterMin);
+    if (fuelOpts.fuelFile) loadAskTally(fuelOpts.fuelFile);
     if (fuelOpts.fuelFile) {
       try {
         const raw = JSON.parse(readFileSync(fuelOpts.fuelFile, "utf8"));
@@ -2181,15 +2196,19 @@ export class LaneManager {
       tools: [
         tool(
           "ask_maksym",
-          "Ask Maksym to DECIDE something, with clickable answer choices; blocks until he answers and returns his answer as text. Only for real decisions that change what you do next — never for progress reports ('Fixed…', 'Deployed…', 'Done…'): write those as normal text and keep working. Maksym wants questions BATCHED: finish the current step, collect every open question, then ask them all in ONE call via `questions` (each answered separately). A lone follow-up question within a few minutes of his last answer is bounced back with 'batch it' unless you set batchComplete=true (meaning: nothing else can come up, this one blocks everything). HOW TO WRITE IT: Maksym is not an engineer and reads this on his phone. Each question is ONE or two short, plain sentences a friend would say: what you need him to decide and why it matters to him. Put any progress ('282 tests green, analyzer clean, X moved to its own file') in your normal reply BEFORE asking, never inside the question. No jargon, no test counts, no file or layer names, no numbered deviation lists. A question over ~300 characters is bounced back for a rewrite. Options are short and human ('Yes, go on', 'Stop, let me look first'), not acknowledgments. SHORT NEVER MEANS HIDING: anything that would change his decision, costs money, touches real users or their data, weakens security, departs from what he asked for, or carries a risk MUST still be said in plain words — inside the question if it affects the choice, otherwise in your reply right before asking. Shorten the words, never the facts.",
+          "Ask Maksym to DECIDE something, with clickable answer choices; blocks until he answers and returns his answer as text. He answers at most " + ASK_DAILY_LIMIT + " interruptions a day from all characters: only money, users' data, access, or a real product choice — every question carries `about` and `myDefault`; routine (retry, continue, skip or re-run a check, catch a branch up, open the PR, assign a ticket, approve your plan, what review to post) is sent back for you to decide and note in your report. Only for real decisions that change what you do next — never for progress reports ('Fixed…', 'Deployed…', 'Done…'): write those as normal text and keep working. Maksym wants questions BATCHED: finish the current step, collect every open question, then ask them all in ONE call via `questions` (each answered separately). A lone follow-up question within a few minutes of his last answer is bounced back with 'batch it' unless you set batchComplete=true (meaning: nothing else can come up, this one blocks everything). HOW TO WRITE IT: Maksym is not an engineer and reads this on his phone. Each question is ONE or two short, plain sentences a friend would say: what you need him to decide and why it matters to him. Put any progress ('282 tests green, analyzer clean, X moved to its own file') in your normal reply BEFORE asking, never inside the question. No jargon, no test counts, no file or layer names, no numbered deviation lists. A question over ~300 characters is bounced back for a rewrite. Options are short and human ('Yes, go on', 'Stop, let me look first'), not acknowledgments. SHORT NEVER MEANS HIDING: anything that would change his decision, costs money, touches real users or their data, weakens security, departs from what he asked for, or carries a risk MUST still be said in plain words — inside the question if it affects the choice, otherwise in your reply right before asking. Shorten the words, never the facts.",
           {
             question: z.string().optional().describe("A single question — one or two short plain sentences for a non-technical friend (what to decide + why it matters to him). Under ~300 characters. (Or use `questions` for several at once.)"),
             options: z.array(z.string()).min(2).max(6).optional().describe("2–6 short answer choices for `question`."),
             multiSelect: z.boolean().optional().describe("true if he may pick more than one option."),
+            about: z.enum(ASK_ABOUT).optional().describe("REQUIRED with `question`: money · user_data · access · product · routine. Routine is sent back for you to decide."),
+            myDefault: z.string().optional().describe("REQUIRED with `question`: what you would pick yourself, short."),
             questions: z.array(z.object({
               question: z.string().describe("The question — one or two short plain sentences for a non-technical friend, under ~300 characters."),
               options: z.array(z.string()).min(2).max(6).describe("2–6 short answer choices."),
               multiSelect: z.boolean().optional(),
+              about: z.enum(ASK_ABOUT).describe("money · user_data · access · product · routine. Routine is sent back for you to decide."),
+              myDefault: z.string().describe("What you would pick yourself, short."),
             })).min(1).max(8).optional().describe("Several questions asked together in one go (preferred over asking one at a time)."),
             batchComplete: z.boolean().optional().describe("Set true only when this single question blocks all further work and no other question can come up. Skips the batching cooldown."),
             story: z.string().describe("REQUIRED. The story so far for someone who did NOT watch you work, 2–5 plain sentences, under 700 characters: what the job is, what you found, what this choice is about and why it matters to him. Everyday words — no code, file names, ticket numbers or jargon, and every project term explained in plain words in the same sentence, every time (he does not know the project). Maksym reads ONLY this and the questions; your chat replies are not in front of him when he answers. Example: 'Anna reviewed the sign-up change and left three notes. One is about which unit we save for a new person — kilometres or miles. Right now we save a unit even when they never picked one, which can show a runner the wrong distances.'"),
@@ -2198,7 +2217,7 @@ export class LaneManager {
             // Normalise the two shapes into one list.
             const list = (args.questions && args.questions.length
               ? args.questions
-              : (args.question ? [{ question: args.question, options: args.options || [], multiSelect: args.multiSelect }] : [])
+              : (args.question ? [{ question: args.question, options: args.options || [], multiSelect: args.multiSelect, about: args.about, myDefault: args.myDefault }] : [])
             ).filter((q) => q.question && q.options && q.options.length >= 2);
             if (!list.length) {
               return { content: [{ type: "text", text: "Nothing was asked: pass `question` + `options` (2–6), or a `questions` array of those." }] };
@@ -2252,6 +2271,20 @@ export class LaneManager {
               log("lane", `${id} ask bounced — cooldown (batch it)`, { sinceMin: mins, q: list[0].question.slice(0, 80) });
               return { content: [{ type: "text", text: `Not sent yet — Maksym answered you only ${mins} minute${mins === 1 ? "" : "s"} ago, and he wants questions BATCHED, not one at a time (every question pauses him and his phone rings). Do this instead: keep working on everything that does NOT depend on this answer, note every other question that comes up, and then call ask_maksym ONCE with a \`questions\` array holding all of them. If this one question truly blocks all further work and nothing else can come up, call again with batchComplete: true.` }] };
             }
+            // GUARD 4 — fewer questions (2026-12-07). Routine is the character's to
+            // decide; past today's budget a product choice is too. Money, users'
+            // data and access always reach him.
+            const verdict = askVerdict(list as { question: string; about?: string; myDefault?: string }[], ASK_TALLY.used(Date.now()));
+            if (verdict.r !== "send") {
+              log("lane", `${id} ask bounced — ${verdict.r}`, { what: verdict.r === "routine" ? verdict.what : undefined, used: ASK_TALLY.used(Date.now()), about: list.map((q: any) => q.about), q: list[0].question.slice(0, 100) });
+              if (verdict.r !== "fix") {
+                l.conversation.push({ from: "them", text: `🤫 Not bothering you with ${list.length === 1 ? "this" : `these ${list.length}`} — ${verdict.r === "routine" ? "it's routine" : `you've had your ${ASK_DAILY_LIMIT} questions today`}, so I'm taking my own call:\n${list.map((q: any, i: number) => `${i + 1}. ${q.question} → **${q.myDefault}**`).join("\n")}`, tool: true });
+                this.onChange();
+              }
+              return { content: [{ type: "text", text: verdict.text }] };
+            }
+            const usedNow = ASK_TALLY.add(Date.now()); saveAskTally();
+            log("lane", `${id} ask counted`, { usedToday: usedNow, limit: ASK_DAILY_LIMIT, about: list.map((q: any) => q.about) });
             const answer = await this.promptChoice(id, {
               story,
               questions: list.map((q) => ({
@@ -2467,7 +2500,7 @@ export class LaneManager {
           systemPrompt: {
             type: "preset",
             preset: "claude_code",
-            append: voiceFor(id) + "\n\n" + "If you need Maksym to decide, choose, approve, or answer ANYTHING before you can correctly continue, you MUST call the `ask_maksym` tool and WAIT — it blocks until he actually replies (he taps an option or types his own answer). Never write a question only in prose and then keep going, and NEVER assume, invent, guess, or imagine his answer. Do not say you have 'his decisions', 'as he decided', or 'per your call' unless an `ask_maksym` answer really came back to you this turn. If the answer would change WHAT you build, ask via `ask_maksym` and wait BEFORE building anything; if it's a minor call, make a sensible choice and note it rather than blocking."
+            append: voiceFor(id) + "\n\n" + "If you need Maksym to decide something only he can (money, users' data, access, or a real product choice — see FEWER QUESTIONS below), you MUST call the `ask_maksym` tool and WAIT — it blocks until he actually replies (he taps an option or types his own answer). Never write a question only in prose and then keep going, and NEVER assume, invent, guess, or imagine his answer. Do not say you have 'his decisions', 'as he decided', or 'per your call' unless an `ask_maksym` answer really came back to you this turn. If the answer would change WHAT you build, ask via `ask_maksym` and wait BEFORE building anything; if it's a minor call, make a sensible choice and note it rather than blocking."
               + " HOW to ask — Maksym is one person running several of you at once, and every question stops him and rings his phone. So: (1) BATCH. Finish the step you're on, gather EVERY open question, and ask them together in ONE `ask_maksym` call using the `questions` array — never one question now and another ten minutes later. Natural batching points: after planning, after a design walkthrough, before opening a PR. (2) Progress is NOT a question. 'Fixed it', 'Deployed to staging', 'Done — take a look' go in your normal reply; never route them through `ask_maksym`. (3) Prefer deciding small things yourself and saying what you chose. The tool enforces (1) and (2): a lone follow-up question right after his last answer, or a question whose options are all acknowledgments, is bounced back to you — that means keep working and batch, not stop."
               + " PICTURES FOR MAKSYM: any picture (png, jpg, gif, webp) you save into ~/Desktop/claude-deliverables/ during a turn, or name by its full path in a reply, is shown to him INSIDE the chat by itself, right in the bubble — so write 'here are the pictures' and say in one plain sentence what each one shows; never send him to a folder or a file name to go and look."
               + " KEEP MAKSYM POSTED: after every meaningful step or phase change, call `post_status` with ONE plain sentence about where you are (what just happened → what's next) — it never waits, and it is NOT a substitute for `ask_maksym`: anything you need him to decide still goes through `ask_maksym`."
@@ -2476,6 +2509,7 @@ export class LaneManager {
               + phoneNote
               + STAY_IN_LANE_NOTE
               + SLEEP_NOTE
+              + ASK_BUDGET_NOTE
               + (REVIEWER_IDS.has(id) ? "" : STAGE_NOTE)
               + (this.notebook && !REVIEWER_IDS.has(id) ? NOTEBOOK_NOTE : "")
               + (REVIEWER_IDS.has(id) ? REVIEW_ONLY_NOTE : "")
