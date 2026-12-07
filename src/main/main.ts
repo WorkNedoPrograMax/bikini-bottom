@@ -18,15 +18,16 @@ import { mailLines, forYouCount, newPings, pingKey, mergeRefusal, briefFor, mark
 import { ghLogin, repoOf, fetchPulls, viewPull, mergePull as ghMergePull, requestReview, branchAt } from "./adapters/pulls";
 import { JiraClient } from "./adapters/jira";
 import { jiraLines, jiraForYou, newJiraPings, plateCounts, projectFromLifecycle, ticketKeyOf, moveAfterMerge, sweepBrief, markJiraOnIt, canHandJira, townForTicket, jiraBrief, type JiraRawIssue, type JiraRawComment } from "./domain/jira";
-import { LaneManager, type AdoptionSupport, type NotebookSupport } from "./adapters/lane";
-import { parseNotebook, notePending, addLine, setCopied, stopVerdict, uncopiedCount, sortedEntries, isFresh, EMPTY_NOTEBOOK, movedForward, catchUpWindow, jqlDate, recallFor, catchUpBrief, type NotebookState } from "./domain/notebook";
+import { LaneManager, pictureThumb, type AdoptionSupport, type NotebookSupport } from "./adapters/lane";
+import { parseNotebook, notePending, addLine, setCopied, stopVerdict, uncopiedCount, sortedEntries, isFresh, EMPTY_NOTEBOOK, movedForward, catchUpWindow, jqlDate, recallFor, catchUpBrief, waitingCards, markCardSeen, type NotebookState } from "./domain/notebook";
+import type { ShowTellCard } from "./domain/showTell";
 import { PointerManager } from "./adapters/pointer/manager";
 import { TerminalManager, listClaudeSessions } from "./adapters/terminal";
 import { defaultName, loadProfile, seedProfile, serializeProfile, profilePath, laneAdoption, townTabsFor, type TownProfile, type DeviceSpec } from "./config/townProfile";
 import { parseSimctlDevices, replacementSim } from "./domain/booth";
 import { androidSerial, iosBooted } from "./adapters/phone";
 import { seedSetup } from "./domain/laneSetup";
-import { existsSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync, writeFileSync, copyFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { initLog, log } from "./log";
 import { startCacheProxy } from "./cacheProxy";
@@ -34,7 +35,7 @@ import { watchState, snapshotGate, calmNow, nextCalm, normalizeCalm, type CalmMo
 import { stuckLanes, wakePlan, scoutVerdict, wakeSign, type LaneNow, type Stuck } from "./domain/wake";
 import { sleepSign, moonPress, morningTelegram } from "./domain/sleep";
 import type { MorningPage } from "../shared/ipc";
-import { CHANNELS, EMPTY_JOB_STATS, EMPTY_FUEL, type Intent, type FirstRunView, type TownSnapshot, type NotebookView, type WindowView, type CharacterId, type CharacterState, type Fuel, type FuelSign, type Gauge, type Attention, type OrderStatus, type TownTab, type AddingTown, type BoothView, type MailView, type MailLine, type JiraView, type JiraLine } from "../shared/ipc";
+import { CHANNELS, EMPTY_JOB_STATS, EMPTY_FUEL, type Intent, type FirstRunView, type TownSnapshot, type NotebookView, type ShowTellView, type WindowView, type CharacterId, type CharacterState, type Fuel, type FuelSign, type Gauge, type Attention, type OrderStatus, type TownTab, type AddingTown, type BoothView, type MailView, type MailLine, type JiraView, type JiraLine } from "../shared/ipc";
 import { fmtClock, fmtWhen, fuelWord, fuelStale, previewOf } from "./adapters/guards";
 
 const IDLE_PREP = { status: "idle" as const, message: "" };
@@ -449,6 +450,62 @@ function notebookTick(townPath: string, key: string, copied: boolean): void {
   log("notebook", copied ? "line copied" : "line unticked", { key });
   pushSnapshot();
 }
+// ─── Show and tell: the card over the whole street (2026-12-07) ──────────────
+// The character's pictures are copied into the town (.bikini/cards/<key>/) so a
+// cleaned worktree or a moved screenshot never blanks a card he has not seen.
+const CARD_PICTURE_MAX = 25 * 1024 * 1024;
+function cardDir(townPath: string, key: string): string { return path.join(townPath, ".bikini", "cards", key); }
+/** Copy the card's pictures into the town → the card with town paths, or what is wrong. */
+function keepCardPictures(townPath: string, key: string, card: Omit<ShowTellCard, "seenAt" | "right">): Omit<ShowTellCard, "seenAt" | "right"> | { error: string } {
+  const take = (file: string, name: string): string | { error: string } => {
+    const src = file.startsWith("~") ? path.join(homedir(), file.slice(1)) : file;
+    if (!path.isAbsolute(src)) return { error: `the picture "${file}" must be an absolute path` };
+    let size = 0;
+    try { const st = statSync(src); if (!st.isFile()) return { error: `"${file}" is not a file` }; size = st.size; } catch { return { error: `the picture "${file}" does not exist — take it first` }; }
+    if (!size || size > CARD_PICTURE_MAX) return { error: `the picture "${file}" is empty or over 25 MB` };
+    const dest = path.join(cardDir(townPath, key), name + path.extname(src).toLowerCase());
+    try { mkdirSync(path.dirname(dest), { recursive: true }); copyFileSync(src, dest); } catch (e) { return { error: `the picture "${file}" could not be copied (${String(e).slice(0, 80)})` }; }
+    if (!pictureThumb(dest)) return { error: `the picture "${file}" is not an image the town can open` };
+    return dest;
+  };
+  const pictures: { file: string; caption: string }[] = [];
+  for (const [i, p] of card.pictures.entries()) { const r = take(p.file, `screen-${i + 1}`); if (typeof r !== "string") return r; pictures.push({ file: r, caption: p.caption }); }
+  let design: string | null = null;
+  if (card.design) { const r = take(card.design, "design"); if (typeof r !== "string") return r; design = r; }
+  return { ...card, pictures, design };
+}
+/** Pictures as data: URLs, made once per file (snapshots are frequent). */
+const cardThumbs = new Map<string, string | null>();
+function cardThumb(file: string): string | null {
+  if (!cardThumbs.has(file)) cardThumbs.set(file, existsSync(file) ? pictureThumb(file) : null);
+  return cardThumbs.get(file) ?? null;
+}
+function showTellViewFor(townPath: string | null): ShowTellView | null {
+  if (!townPath) return null;
+  const waiting = waitingCards(notebookOf(townPath));
+  const e = waiting[0];
+  if (!e?.card) return null;
+  const c = e.card;
+  return {
+    key: e.key, characterId: e.characterId, name: e.name || (ROSTER.find((r) => r.id === e.characterId)?.name ?? e.characterId),
+    title: c.title, before: c.before, after: c.after, where: c.where,
+    pictures: c.pictures.map((p) => ({ src: cardThumb(p.file), caption: p.caption })).filter((p): p is { src: string; caption: string } => !!p.src),
+    design: c.design ? cardThumb(c.design) : null,
+    noPictureBecause: c.noPictureBecause,
+    question: c.question, options: c.options, answer: c.answer,
+    more: waiting.length - 1,
+    site: jiraSite(),
+  };
+}
+function showTellAnswered(townPath: string, key: string, picked: number): void {
+  const st = notebookOf(townPath);
+  const e = st.entries.find((x) => x.key === key);
+  if (!e?.card || e.card.seenAt != null) return;
+  saveNotebook(townPath, markCardSeen(st, key, picked, Date.now()));
+  log("notebook", "card answered", { key, right: picked === e.card.answer });
+  pushSnapshot();
+}
+
 /** What the lane engine may do to this town's notebook. */
 function notebookSupportFor(townPath: string): NotebookSupport {
   return {
@@ -458,9 +515,13 @@ function notebookSupportFor(townPath: string): NotebookSupport {
       if (r.added) { saveNotebook(townPath, r.state); log("notebook", "a line is owed", { key, characterId }); pushSnapshot(); }
       return r.added;
     },
-    add: (characterId, key, sentence) => {
+    add: (characterId, key, sentence, cardIn) => {
       const name = ROSTER.find((r) => r.id === characterId)?.name ?? characterId;
-      const r = addLine(notebookOf(townPath), { key, sentence, characterId, name, at: Date.now() });
+      if (notebookOf(townPath).entries.some((e) => e.key === key)) return "dupe";
+      const kept = keepCardPictures(townPath, key, cardIn);
+      if ("error" in kept) { log("notebook", "card refused — its pictures", { key, characterId, error: kept.error }); return kept; }
+      const card: ShowTellCard = { ...kept, seenAt: null, right: null };
+      const r = addLine(notebookOf(townPath), { key, sentence, characterId, name, at: Date.now(), card });
       if (r.result === "new") { saveNotebook(townPath, r.state); log("notebook", "line written", { key, characterId, sentence }); pushSnapshot(); }
       else log("notebook", "line refused — the key already has one", { key, characterId, by: r.existing?.characterId });
       return r.result;
@@ -1627,6 +1688,7 @@ function snapshot(): TownSnapshot {
   base.mail = fx?.mail !== undefined ? fx.mail : mailViewFor(currentTownPath, base.characters);
   base.jira = fx?.jira !== undefined ? fx.jira : jiraViewFor(currentTownPath, base.characters);
   base.notebook = fx?.notebook !== undefined ? fx.notebook : notebookViewFor(currentTownPath, base.characters);
+  base.showTell = fx?.showTell !== undefined ? fx.showTell : showTellViewFor(currentTownPath);
   return base;
 }
 
@@ -1635,7 +1697,7 @@ function snapshot(): TownSnapshot {
 // character with a chalk line, a full Orders board) can be photographed with
 // `BIKINI_CAPTURE` and no job running. Shape: { characters?: { [id]: Partial<CharacterView> },
 // orders?: OrderLine[], fuelSign?: FuelSign }. Unset in normal runs → no-op.
-type Fixture = { wake?: TownSnapshot["wake"]; sleep?: TownSnapshot["sleep"]; morning?: MorningPage[]; characters?: Record<string, Partial<TownSnapshot["characters"][number]>>; orders?: TownSnapshot["orders"]; fuelSign?: FuelSign | null; pointerUrl?: string; window?: Partial<WindowView>; towns?: TownTab[]; townName?: string; addingTown?: AddingTown; booth?: BoothView | null; mail?: MailView | null; jira?: JiraView | null; notebook?: NotebookView | null };
+type Fixture = { wake?: TownSnapshot["wake"]; sleep?: TownSnapshot["sleep"]; morning?: MorningPage[]; characters?: Record<string, Partial<TownSnapshot["characters"][number]>>; orders?: TownSnapshot["orders"]; fuelSign?: FuelSign | null; pointerUrl?: string; window?: Partial<WindowView>; towns?: TownTab[]; townName?: string; addingTown?: AddingTown; booth?: BoothView | null; mail?: MailView | null; jira?: JiraView | null; notebook?: NotebookView | null; showTell?: ShowTellView | null };
 let fixture: Fixture | null | undefined;
 function loadFixture(): Fixture | null {
   if (fixture === undefined) {
@@ -1929,6 +1991,9 @@ async function handleIntent(intent: Intent): Promise<void> {
       if (currentTownPath) await handOffJira(currentTownPath, intent.id, intent.characterId);
       break;
 
+    case "showTellAnswered":
+      if (currentTownPath) showTellAnswered(currentTownPath, String(intent.key || ""), Number(intent.picked));
+      break;
     case "notebookCopied":
       if (currentTownPath) notebookTick(currentTownPath, String(intent.key || ""), !!intent.copied);
       break;

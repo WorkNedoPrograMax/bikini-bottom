@@ -918,3 +918,40 @@ html, body {
 .notepaper .catch .faces button img { height: 24px; width: auto; }
 .notepaper .catch .faces button:disabled { opacity: .45; cursor: default; }
 .notepaper .catch .paper-btn { padding: 4px 10px; font-size: 12px; }
+
+/* Show and tell (2026-12-07): a finished ticket's card over the whole town.
+   Above every board and window; below only the big-picture zoom. */
+.showtell { position: fixed; inset: 0; z-index: 900; background: rgba(4, 34, 47, 0.93); display: flex; align-items: center; justify-content: center; padding: 3vh 3vw; }
+.st-card { background: #fffaf0; color: #1b2a33; border-radius: 18px; box-shadow: 0 12px 60px rgba(0,0,0,0.55); width: min(1100px, 96vw); max-height: 94vh; overflow: auto; padding: 22px 28px 24px; font-family: var(--body); }
+.st-head { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; }
+.st-face { width: 58px; height: 58px; object-fit: contain; }
+.st-who { flex: 1; }
+.st-kicker { font-family: var(--disp); font-size: 14px; color: #5b6b74; }
+.st-title { font-family: var(--disp); font-size: 28px; line-height: 1.15; }
+.st-key { font-size: 13px; color: #2275a8; text-decoration: none; }
+.st-more { font-family: var(--disp); font-size: 13px; color: #5b6b74; background: #efe6d2; border-radius: 999px; padding: 4px 10px; }
+.st-body { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); gap: 24px; align-items: start; }
+.st-body.solo { grid-template-columns: 1fr; }
+.st-pics { display: flex; gap: 12px; justify-content: center; align-items: flex-start; }
+.st-pic { margin: 0; flex: 0 1 auto; text-align: center; }
+.st-pic img { max-height: 66vh; max-width: 100%; border-radius: 12px; box-shadow: 0 3px 14px rgba(0,0,0,0.22); cursor: zoom-in; background: #fff; }
+.st-pic.design img { outline: 3px dashed #c58af9; outline-offset: 3px; }
+.st-pic figcaption { font-size: 13px; color: #5b6b74; margin-top: 6px; }
+.st-nopic { background: #ffe1dc; color: #a02a14; border-radius: 10px; padding: 8px 12px; margin: 4px 0 12px; font-size: 15px; }
+.st-ba { display: grid; grid-template-columns: 1fr; gap: 10px; }
+.st-col { border-radius: 12px; padding: 12px 14px; }
+.st-col.before { background: #f1ece2; }
+.st-col.after { background: #dff3e4; }
+.st-label { font-family: var(--disp); font-size: 13px; text-transform: uppercase; letter-spacing: 1px; color: #5b6b74; }
+.st-text { font-size: 17px; line-height: 1.35; margin-top: 4px; }
+.st-where { margin: 12px 2px 0; font-size: 16px; }
+.st-q { margin-top: 14px; border-top: 2px dashed #e3d8c2; padding-top: 14px; }
+.st-qtext { font-family: var(--disp); font-size: 20px; margin-bottom: 10px; }
+.st-opts { display: flex; flex-direction: column; gap: 8px; }
+.st-opt { text-align: left; font: inherit; font-size: 16px; padding: 10px 14px; border-radius: 10px; border: 2px solid #e3d8c2; background: #fff; cursor: pointer; color: inherit; }
+.st-opt:hover:not(:disabled) { border-color: #2275a8; }
+.st-opt:disabled { cursor: default; }
+.st-opt.right { border-color: #2e9d55; background: #dff3e4; }
+.st-opt.wrong { border-color: #d6452a; background: #ffe1dc; }
+.st-verdict { margin-top: 10px; font-size: 15px; }
+.st-done { margin-top: 12px; font-family: var(--disp); font-size: 18px; padding: 10px 26px; border-radius: 999px; border: none; background: var(--coral); color: #fff; cursor: pointer; }

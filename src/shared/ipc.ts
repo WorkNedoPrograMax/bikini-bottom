@@ -591,6 +591,29 @@ export interface TownSnapshot {
   jira: JiraView | null;
   /** The Notebook: one line per finished ticket (null before a town is open). */
   notebook: NotebookView | null;
+  /** Show and tell: the oldest card Maksym has not answered, over the whole street (null: none waiting). */
+  showTell?: ShowTellView | null;
+}
+
+/** A finished ticket's card, as the screen draws it (pictures as data: URLs). */
+export interface ShowTellView {
+  key: string;
+  characterId: CharacterId;
+  name: string;
+  title: string;
+  before: string;
+  after: string;
+  where: string;
+  pictures: { src: string; caption: string }[];
+  design: string | null;
+  noPictureBecause: string | null;
+  question: string;
+  options: string[];
+  answer: number;
+  /** Cards still waiting after this one. */
+  more: number;
+  /** The Jira site, to open the key ("" when none). */
+  site: string;
 }
 
 /** Renderer → main. Named intents only — never raw fs/git/SDK calls (AD-4). */
@@ -665,6 +688,8 @@ export type Intent =
   | { type: "openPull"; number: number }
   // The Notebook: Maksym ticks a line once it is in his paper notebook.
   | { type: "notebookCopied"; key: string; copied: boolean }
+  // Show and tell: Maksym answered a card's question (index picked) — the card goes.
+  | { type: "showTellAnswered"; key: string; picked: number }
   // …and asks a character to write the lines for what moved before (days back: 1 today, 2 since yesterday, 7 this week).
   | { type: "notebookCatchUp"; days: number; characterId: CharacterId };
 

@@ -14,6 +14,7 @@
 //     the stop refused ONCE ("write the line, then finish"); never twice, so a
 //     stubborn session can always end.
 import type { CharacterId } from "../../shared/ipc";
+import { parseCard, type ShowTellCard } from "./showTell";
 
 export interface NotebookEntry {
   /** The ticket, "HIGHCAP-275". One entry per key, ever. */
@@ -27,6 +28,8 @@ export interface NotebookEntry {
   /** Maksym ticked it: copied into the paper notebook. */
   copied: boolean;
   copiedAt: number | null;
+  /** The show-and-tell card (2026-12-07) — null on lines written before it. */
+  card: ShowTellCard | null;
 }
 
 /** A ticket that reached Code Review with no line yet — who owes the line. */
@@ -53,7 +56,7 @@ export function parseNotebook(raw: unknown): NotebookState {
     const sentence = String(x.sentence || "").trim();
     if (!key || !sentence || seen.has(key)) continue;
     seen.add(key);
-    entries.push({ key, sentence, characterId: String(x.characterId || "bob") as CharacterId, name: String(x.name || ""), at: Number(x.at) || 0, copied: !!x.copied, copiedAt: x.copiedAt ? Number(x.copiedAt) || null : null });
+    entries.push({ key, sentence, characterId: String(x.characterId || "bob") as CharacterId, name: String(x.name || ""), at: Number(x.at) || 0, copied: !!x.copied, copiedAt: x.copiedAt ? Number(x.copiedAt) || null : null, card: parseCard(x.card) });
   }
   const pending: NotebookPending[] = [];
   for (const p of Array.isArray(o.pending) ? o.pending : []) {
@@ -178,16 +181,30 @@ export function notePending(state: NotebookState, key: string, characterId: Char
 }
 
 /** The line lands: first one per key wins; the key's pending goes. */
-export function addLine(state: NotebookState, line: { key: string; sentence: string; characterId: CharacterId; name: string; at: number }): { state: NotebookState; result: "new" | "dupe"; existing?: NotebookEntry } {
+export function addLine(state: NotebookState, line: { key: string; sentence: string; characterId: CharacterId; name: string; at: number; card?: ShowTellCard | null }): { state: NotebookState; result: "new" | "dupe"; existing?: NotebookEntry } {
   const existing = state.entries.find((e) => e.key === line.key);
   if (existing) return { state, result: "dupe", existing };
-  const entry: NotebookEntry = { key: line.key, sentence: line.sentence, characterId: line.characterId, name: line.name, at: line.at, copied: false, copiedAt: null };
+  const entry: NotebookEntry = { key: line.key, sentence: line.sentence, characterId: line.characterId, name: line.name, at: line.at, copied: false, copiedAt: null, card: line.card ?? null };
   return { state: { entries: [...state.entries, entry], pending: state.pending.filter((p) => p.key !== line.key) }, result: "new" };
 }
 
 /** Maksym ticks (or unticks) a line. */
 export function setCopied(state: NotebookState, key: string, copied: boolean, at: number): NotebookState {
   return { entries: state.entries.map((e) => e.key === key ? { ...e, copied, copiedAt: copied ? at : null } : e), pending: state.pending };
+}
+
+// ─── Show and tell: the cards waiting for Maksym ─────────────────────────────
+/** Cards he has not answered yet, oldest first — the screen shows the first. */
+export function waitingCards(state: NotebookState): NotebookEntry[] {
+  return state.entries.filter((e) => e.card && e.card.seenAt == null).sort((a, b) => a.at - b.at);
+}
+
+/** He answered a card's question: it is seen (first answer counts for `right`). */
+export function markCardSeen(state: NotebookState, key: string, picked: number, at: number): NotebookState {
+  return {
+    entries: state.entries.map((e) => (e.key === key && e.card && e.card.seenAt == null ? { ...e, card: { ...e.card, seenAt: at, right: picked === e.card.answer } } : e)),
+    pending: state.pending,
+  };
 }
 
 /** What the Stop hook tells the CLI. A pending key of THIS character with no
@@ -210,7 +227,7 @@ export function nudgeText(keys: string | string[]): string {
   const ks = Array.isArray(keys) ? keys : [keys];
   const list = ks.join(", ");
   const one = ks.length === 1;
-  return `Maksym's notebook: ${list} ${one ? "reached Code Review this job and has" : "have"} no notebook line yet. Before you finish, call the \`notebook_line\` tool once PER TICKET (${one ? `key "${ks[0]}"` : `keys ${list}`}) with ONE sentence in Ukrainian that names the key, says what exactly was done, and what the core technical problem was (he copies it by hand into a paper notebook, so one plain sentence, no Markdown, under ${SENTENCE_MAX} characters). Then finish as usual.`;
+  return `Maksym's notebook: ${list} ${one ? "reached Code Review this job and has" : "have"} no notebook line yet. Before you finish, call the \`notebook_line\` tool once PER TICKET (${one ? `key "${ks[0]}"` : `keys ${list}`}) with ONE sentence in Ukrainian that names the key, says what exactly was done, and what the core technical problem was (he copies it by hand into a paper notebook, so one plain sentence, no Markdown, under ${SENTENCE_MAX} characters) AND the show-and-tell card fields (title, before, after, where, screenshots, design, question, three options, answer) — the card goes over his whole screen, so take the screenshots first. Then finish as usual.`;
 }
 
 /** The line as the character's chat shows it. */
@@ -297,5 +314,5 @@ export function catchUpBrief(o: { tickets: MovedTicket[]; recalls: Recall[]; sit
   const recalls = o.recalls.length
     ? "\n\nWHAT THE CHARACTER WHO DID IT SAID WHEN FINISHING (from the town's own records — the best context you have, use it first):\n" + o.recalls.map((r) => `- ${r.key} · ${r.name}, order "${r.title}": ${r.said}`).join("\n")
     : "\n\n(The town found no finished conversation naming these tickets — build the context from Jira and GitHub.)";
-  return `Catch-up for Maksym's paper notebook. These tickets of his moved forward on Jira between ${day(o.from)} and ${day(o.to)} and have no notebook line yet:\n${lines}${recalls}\n\nFor EACH ticket: read it on Jira (${o.site}/browse/<key> — the Atlassian MCP tools: the issue, its comments), find its pull request (${o.repos.length ? `\`gh pr list --state all --search "<key>" --repo ${o.repos.join(" / ")}\`` : "`gh pr list --state all --search \"<key>\"`"}; read the PR body and skim the diff), then call the \`notebook_line\` tool with that key and ONE sentence in Ukrainian that names the key, says what exactly was done, and what the core technical problem was. He copies each sentence by hand into a paper notebook, so: one plain sentence, no Markdown, under ${SENTENCE_MAX} characters, concrete (what changed for the user or the code, and the real hard part — not "fixed a bug"). One call per ticket; a ticket that already has a line is refused, skip it.\n\nRules: change no code, open no PR, move no ticket, post no comment — this is reading and writing lines only. When every line is written, finish with a short plain report: which lines you wrote and anything you could not find.`;
+  return `Catch-up for Maksym's paper notebook. These tickets of his moved forward on Jira between ${day(o.from)} and ${day(o.to)} and have no notebook line yet:\n${lines}${recalls}\n\nFor EACH ticket: read it on Jira (${o.site}/browse/<key> — the Atlassian MCP tools: the issue, its comments), find its pull request (${o.repos.length ? `\`gh pr list --state all --search "<key>" --repo ${o.repos.join(" / ")}\`` : "`gh pr list --state all --search \"<key>\"`"}; read the PR body and skim the diff), then call the \`notebook_line\` tool with that key and ONE sentence in Ukrainian that names the key, says what exactly was done, and what the core technical problem was. He copies each sentence by hand into a paper notebook, so: one plain sentence, no Markdown, under ${SENTENCE_MAX} characters, concrete (what changed for the user or the code, and the real hard part — not "fixed a bug"). Each call also carries the show-and-tell card (title, before, after, where, question, three options, answer — see the tool); for these older tickets screenshots are optional: attach a PR's screenshots if it has them, else fill noPictureBecause with "catch-up of an older ticket". One call per ticket; a ticket that already has a line is refused, skip it.\n\nRules: change no code, open no PR, move no ticket, post no comment — this is reading and writing lines only. When every line is written, finish with a short plain report: which lines you wrote and anything you could not find.`;
 }

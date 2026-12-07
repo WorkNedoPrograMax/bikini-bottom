@@ -124,5 +124,33 @@ ok(/if \(old && drawn === notebookDrawn\) return;/.test(fn) && /JSON\.stringify\
 ok(/const keep = old \? old\.scrollTop : 0;/.test(fn) && /paper\.scrollTop = keep;/.test(fn) && fn.indexOf("noteboard.replaceChildren(pad)") < fn.indexOf("paper.scrollTop = keep"), "a redraw puts the scroll back where it was, after the new paper is in the page");
 ok(/function closeNotebook\(\) \{[^\n]*notebookDrawn = null;/.test(rjs), "closing the notebook forgets what was drawn, so the next open draws fresh");
 
+console.log("show and tell — the card over the whole town (2026-12-07):");
+const S = require("../dist/main/domain/showTell.js");
+const good = { title: "Delete a logged workout", before: "A wrong run stayed in the week forever, nothing could remove it.", after: "Swipe a run left on Today and tap Delete; it can be undone for a day.", where: "Today screen, swipe a logged run left", screenshots: ["/tmp/a.png"], captions: ["Swiped"], design: "/tmp/d.png", question: "How do you remove a logged run now?", options: ["Swipe it left on Today", "Ask support", "It cannot be removed"], answer: 0 };
+ok(S.cardCheck(good, true).ok, "a plain card with a screenshot and a design passes");
+ok(!S.cardCheck({ ...good, screenshots: [] }, true).ok, "an app town with no screenshot and no reason → refused");
+ok(S.cardCheck({ ...good, screenshots: [], design: undefined, noPictureBecause: "the test phone was broken all job long" }, true).ok, "…unless it says why it truly could not");
+ok(S.cardCheck({ ...good, screenshots: [], design: undefined }, false).ok, "a server town may send no picture");
+ok(/developer word "endpoint"/.test(S.cardCheck({ ...good, after: "The delete endpoint now accepts runs logged in the last day." }, true).reason || ""), "developer words in before/after → refused, naming the word");
+ok(/camelCase/.test(S.cardCheck({ ...good, before: "The deleteRun call always failed for the runner." }, true).reason || ""), "a camelCase code name → refused");
+ok(/code file/.test(S.cardCheck({ ...good, where: "today_screen.dart on the Today tab" }, true).reason || ""), "a code file name → refused");
+ok(!S.cardCheck({ ...good, options: ["a", "b"] }, true).ok && !S.cardCheck({ ...good, options: ["a", "A", "b"] }, true).ok && !S.cardCheck({ ...good, answer: 3 }, true).ok, "exactly three different options and an answer 0–2");
+ok(!S.cardCheck({ ...good, screenshots: ["/tmp/a.png", "/tmp/b.png", "/tmp/c.png", "/tmp/d.png"] }, true).ok && !S.cardCheck({ ...good, screenshots: ["/tmp/a.pdf"] }, true).ok, "at most three pictures, and pictures only");
+ok(!S.cardCheck({ ...good, after: good.before }, true).ok, "before and after the same → refused");
+const card = { ...S.cardCheck(good, true).card, seenAt: null, right: null };
+let sc = N.addLine(N.EMPTY_NOTEBOOK, { key: "HIGHCAP-1", sentence: "s", characterId: "bob", name: "Bob", at: 5, card }).state;
+sc = N.addLine(sc, { key: "HIGHCAP-2", sentence: "s", characterId: "pat", name: "Pat", at: 3, card }).state;
+sc = N.addLine(sc, { key: "HIGHCAP-3", sentence: "s", characterId: "pat", name: "Pat", at: 1 }).state;
+ok(N.waitingCards(sc).map((e) => e.key).join() === "HIGHCAP-2,HIGHCAP-1", "waiting cards: oldest first, lines with no card never pop");
+const sc2 = N.markCardSeen(sc, "HIGHCAP-2", 1, 9);
+const e2 = sc2.entries.find((e) => e.key === "HIGHCAP-2");
+ok(e2.card.seenAt === 9 && e2.card.right === false && N.waitingCards(sc2).length === 1, "an answer clears the card and records whether it was right");
+ok(N.markCardSeen(sc2, "HIGHCAP-2", 0, 99).entries.find((e) => e.key === "HIGHCAP-2").card.right === false, "the first answer counts — a second one changes nothing");
+const back = N.parseNotebook(JSON.parse(JSON.stringify(sc2)));
+ok(back.entries.find((e) => e.key === "HIGHCAP-1").card?.question === good.question && back.entries.find((e) => e.key === "HIGHCAP-3").card === null && N.waitingCards(back).length === 1, "cards survive a save and a restart; old lines load with no card");
+const sc3 = rjs.slice(rjs.indexOf("function renderShowTell("), rjs.indexOf("function el("));
+ok(/if \(box && showTellKey === c\.key\) return;/.test(sc3), "a snapshot for the same card does not redraw it (his pick stays)");
+ok(!/Escape/.test(sc3) && !/st-close/.test(sc3) && /type: "showTellAnswered"/.test(sc3) && /if \(picked === null\) return;/.test(sc3), "no Escape, no close button: only an answered question sends it away");
+
 console.log(fails ? `\n${fails} check(s) failed` : "\nall notebook checks passed");
 process.exit(fails ? 1 : 0);

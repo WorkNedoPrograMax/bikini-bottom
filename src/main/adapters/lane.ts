@@ -18,10 +18,11 @@ import { ensureWorktree, headSha, serveJob, sendBack, switchBranch } from "./git
 import { clearStrayApiKey } from "./claude";
 import { normalizeResetsAt, parseLimitText, fmtClock, isAckOnly, foldFuel, fuelWarnDue, sanitizeStatus, statusAccepted, fallbackNote } from "./guards";
 import { jiraMoveOf, jiraTransitionsOf, reachedReview, sentenceCheck, nudgeText, bubbleText } from "../domain/notebook";
+import { cardCheck, CARD_HOW, type ShowTellCard } from "../domain/showTell";
 
 // The Notebook, as the character hears it (2026-11-10). Maksym copies one
 // sentence per finished ticket into a paper notebook so the work stays his.
-const NOTEBOOK_NOTE = " MAKSYM'S NOTEBOOK: the moment you move a ticket to Code Review (the work is done from his side), call the `notebook_line` tool ONCE with that ticket key and ONE sentence in Ukrainian that names the key, says what exactly was done, and what the core technical problem was — he copies it by hand into a paper notebook before stand-up, so plain words, no Markdown, under 280 characters. The town refuses your first attempt to finish while a moved ticket has no line, so write it before your final report.";
+const NOTEBOOK_NOTE = " MAKSYM'S NOTEBOOK: the moment you move a ticket to Code Review (the work is done from his side), call the `notebook_line` tool ONCE with that ticket key and ONE sentence in Ukrainian that names the key, says what exactly was done, and what the core technical problem was — he copies it by hand into a paper notebook before stand-up, so plain words, no Markdown, under 280 characters. The same call carries the SHOW AND TELL card (see the tool): the screens you built beside the design, before/after in the runner's words, and one question — it goes over his whole screen until he answers, so take the screenshots on the test phone BEFORE you move the ticket. The town refuses your first attempt to finish while a moved ticket has no line, so write it before your final report.";
 import { shouldLand, type Landing, type DeviceSpec } from "../config/townProfile";
 import { setupNote, setupActivity, type LaneSetup, type SetupReport } from "../domain/laneSetup";
 import { runSetup, setupDue, loadReport } from "./laneSetup";
@@ -583,8 +584,9 @@ export interface NotebookSupport {
   hasLine(key: string): boolean;
   /** This ticket reached review with no line — this character owes one. True when newly noted. */
   pending(key: string, characterId: CharacterId): boolean;
-  /** The character's line → "new" (kept) or "dupe" (the key already had one). */
-  add(characterId: CharacterId, key: string, sentence: string): "new" | "dupe";
+  /** The character's line and card → "new" (kept), "dupe" (the key already had
+   *  one), or what is wrong with the card's files (nothing kept). */
+  add(characterId: CharacterId, key: string, sentence: string, card: Omit<ShowTellCard, "seenAt" | "right">): "new" | "dupe" | { error: string };
   /** The Stop hook's question: the refusal text to block THIS finish with, or null to let it end. */
   stopVerdict(characterId: CharacterId, stopHookActive: boolean): string | null;
   /** The ticket's column on Jira right now (null: no token, or Jira did not answer). */
@@ -2400,21 +2402,35 @@ export class LaneManager {
         // it, one per ticket, and refuses one finish when it is owed (Stop hook).
         tool(
           "notebook_line",
-          "Write the ONE line for Maksym's paper notebook about a ticket whose work is done (it reached Code Review). Exactly one sentence IN UKRAINIAN that names the ticket key, says what exactly was done, and what the core technical problem was — he copies it by hand with a pen, so plain words, no Markdown, under 280 characters. One line per ticket, ever: a second call for the same key is refused. Call it right after moving the ticket to Code Review, before you finish.",
+          "Write the ONE line for Maksym's paper notebook about a ticket whose work is done (it reached Code Review), with its show-and-tell card. The line: exactly one sentence IN UKRAINIAN that names the ticket key, says what exactly was done, and what the core technical problem was — he copies it by hand with a pen, so plain words, no Markdown, under 280 characters. " + CARD_HOW + " The card is in plain English. One call per ticket, ever: a second call for the same key is refused. Call it right after moving the ticket to Code Review, before you finish.",
           {
             key: z.string().describe("The ticket key, e.g. HIGHCAP-275."),
             sentence: z.string().describe("One Ukrainian sentence: the key · what was done · the core technical problem. Example: 'HIGHCAP-275: додав екран плану з вкладками й кешем на день, головна проблема — сервер віддавав дати без часового поясу, тож день зсувався на годину.'"),
+            title: z.string().describe("Card: the feature in plain words, e.g. 'Delete a logged workout'."),
+            before: z.string().describe("Card: what a person using the app had or saw BEFORE, in their words, e.g. 'A logged run could not be removed — a wrong entry stayed in the week forever.'"),
+            after: z.string().describe("Card: what they have NOW, e.g. 'Swipe a run left on Today and tap Delete; it can be undone for 24 hours.'"),
+            where: z.string().describe("Card: where in the app they meet it, e.g. 'Today screen → a logged run → swipe left'."),
+            screenshots: z.array(z.string()).optional().describe("Card: up to 3 absolute paths to PNG/JPG screenshots of the screen AS BUILT, from the test phone."),
+            captions: z.array(z.string()).optional().describe("Card: one short caption per screenshot, same order."),
+            design: z.string().optional().describe("Card: absolute path to the Figma design frame as a PNG, when the ticket has a design."),
+            noPictureBecause: z.string().optional().describe("Card: only when no screenshot could be taken — why."),
+            question: z.string().describe("Card: one question about what changed for the runner, answerable after 30 seconds with this card."),
+            options: z.array(z.string()).describe("Card: exactly three short answers."),
+            answer: z.number().describe("Card: index (0, 1 or 2) of the right option."),
           },
           async (args) => {
             if (!this.notebook) return { content: [{ type: "text", text: "This town keeps no notebook. Carry on." }] };
             const key = String(args.key || "").trim().toUpperCase();
             const c = sentenceCheck(key, args.sentence);
             if (!c.ok) return { content: [{ type: "text", text: `Not written — ${c.reason}. Fix that one thing and call notebook_line once more.` }] };
-            const r = this.notebook.add(id, key, c.sentence);
+            const cc = cardCheck(args, !!this.device);
+            if (!cc.ok) return { content: [{ type: "text", text: `Not written — the card: ${cc.reason}. Fix that one thing and call notebook_line once more.` }] };
+            const r = this.notebook.add(id, key, c.sentence, cc.card);
             if (r === "dupe") return { content: [{ type: "text", text: `${key} already has its notebook line — nothing added. Carry on.` }] };
+            if (typeof r === "object") return { content: [{ type: "text", text: `Not written — ${r.error}. Fix that one thing and call notebook_line once more.` }] };
             l.conversation.push({ from: "them", text: bubbleText(c.sentence), tool: true });
             this.onChange();
-            return { content: [{ type: "text", text: `Written to Maksym's notebook: ${c.sentence} Carry on and finish.` }] };
+            return { content: [{ type: "text", text: `Written to Maksym's notebook: ${c.sentence} The card "${cc.card.title}" will go over his screen. Carry on and finish.` }] };
           },
         ),
       ],
