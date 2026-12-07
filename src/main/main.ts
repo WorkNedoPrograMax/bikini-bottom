@@ -21,6 +21,7 @@ import { jiraLines, jiraForYou, newJiraPings, plateCounts, projectFromLifecycle,
 import { LaneManager, pictureThumb, type AdoptionSupport, type NotebookSupport } from "./adapters/lane";
 import { parseNotebook, notePending, addLine, setCopied, stopVerdict, uncopiedCount, sortedEntries, isFresh, EMPTY_NOTEBOOK, movedForward, catchUpWindow, jqlDate, recallFor, catchUpBrief, waitingCards, markCardSeen, type NotebookState } from "./domain/notebook";
 import type { ShowTellCard } from "./domain/showTell";
+import { buildStandup, standupDue, standupEmpty, kyivParts, type LaneNow as StandupLane } from "./domain/standup";
 import { PointerManager } from "./adapters/pointer/manager";
 import { TerminalManager, listClaudeSessions } from "./adapters/terminal";
 import { defaultName, loadProfile, seedProfile, serializeProfile, profilePath, laneAdoption, townTabsFor, type TownProfile, type DeviceSpec } from "./config/townProfile";
@@ -35,7 +36,7 @@ import { watchState, snapshotGate, calmNow, nextCalm, normalizeCalm, type CalmMo
 import { stuckLanes, wakePlan, scoutVerdict, wakeSign, type LaneNow, type Stuck } from "./domain/wake";
 import { sleepSign, moonPress, morningTelegram } from "./domain/sleep";
 import type { MorningPage } from "../shared/ipc";
-import { CHANNELS, EMPTY_JOB_STATS, EMPTY_FUEL, type Intent, type FirstRunView, type TownSnapshot, type NotebookView, type ShowTellView, type WindowView, type CharacterId, type CharacterState, type Fuel, type FuelSign, type Gauge, type Attention, type OrderStatus, type TownTab, type AddingTown, type BoothView, type MailView, type MailLine, type JiraView, type JiraLine } from "../shared/ipc";
+import { CHANNELS, EMPTY_JOB_STATS, EMPTY_FUEL, type Intent, type FirstRunView, type TownSnapshot, type NotebookView, type ShowTellView, type StandupView, type WindowView, type CharacterId, type CharacterState, type Fuel, type FuelSign, type Gauge, type Attention, type OrderStatus, type TownTab, type AddingTown, type BoothView, type MailView, type MailLine, type JiraView, type JiraLine } from "../shared/ipc";
 import { fmtClock, fmtWhen, fuelWord, fuelStale, previewOf } from "./adapters/guards";
 
 const IDLE_PREP = { status: "idle" as const, message: "" };
@@ -497,6 +498,40 @@ function showTellViewFor(townPath: string | null): ShowTellView | null {
     site: jiraSite(),
   };
 }
+// ───────────── The stand-up card (11:45 Kyiv, weekdays) ─────────────
+// Built from every town: the notebook lines since the last daily, and what each
+// character is on now. Up from 11:45 until he closes it (or 13:00 passes).
+let standupAsked = false; // he pressed "stand-up" himself: show it now, whatever the time
+function standupNow(): StandupView | null {
+  const now = Date.now();
+  if (!standupAsked && !standupDue(now, cfg.data.standupSeenDay ?? null)) return null;
+  const lines: { key: string; sentence: string; name: string; at: number; card: { title: string; after: string } | null }[] = [];
+  const lanesNow: StandupLane[] = [];
+  for (const t of towns.values()) {
+    for (const e of notebookOf(t.path).entries) lines.push({ key: e.key, sentence: e.sentence, name: e.name || (ROSTER.find((r) => r.id === e.characterId)?.name ?? e.characterId), at: e.at, card: e.card ? { title: e.card.title, after: e.card.after } : null });
+    for (const r of ROSTER) {
+      if (r.isHomeBase || TERMINAL_IDS.has(r.id)) continue;
+      const L = t.lanes;
+      lanesNow.push({ name: r.name, order: L.lastPromptFor(r.id), working: L.isWorking(r.id), waitingOnYou: L.hasPendingChoice(r.id) || L.hasPendingAsk(r.id), limitedUntil: L.limitedUntil(r.id), paused: L.isPaused(r.id) || L.isBurned(r.id), reviewer: REVIEWER_IDS.has(r.id) });
+    }
+  }
+  const s = buildStandup({ now, lines, lanes: lanesNow });
+  if (standupEmpty(s) && !standupAsked) return null;
+  return s;
+}
+async function standupSeen(): Promise<void> {
+  standupAsked = false;
+  await cfg.save({ standupSeenDay: kyivParts(Date.now()).day });
+  log("standup", "card closed", { day: cfg.data.standupSeenDay });
+  pushSnapshot();
+}
+// Once a minute: is it 11:45 yet? (snapshots are pushed on change, not on the clock)
+let standupWasDue = false;
+setInterval(() => {
+  const due = standupDue(Date.now(), cfg.data.standupSeenDay ?? null);
+  if (due !== standupWasDue) { standupWasDue = due; if (due) log("standup", "card up"); pushSnapshot(); }
+}, 60_000);
+
 function showTellAnswered(townPath: string, key: string, picked: number): void {
   const st = notebookOf(townPath);
   const e = st.entries.find((x) => x.key === key);
@@ -1689,6 +1724,7 @@ function snapshot(): TownSnapshot {
   base.jira = fx?.jira !== undefined ? fx.jira : jiraViewFor(currentTownPath, base.characters);
   base.notebook = fx?.notebook !== undefined ? fx.notebook : notebookViewFor(currentTownPath, base.characters);
   base.showTell = fx?.showTell !== undefined ? fx.showTell : showTellViewFor(currentTownPath);
+  base.standup = fx?.standup !== undefined ? fx.standup : standupNow();
   return base;
 }
 
@@ -1697,7 +1733,7 @@ function snapshot(): TownSnapshot {
 // character with a chalk line, a full Orders board) can be photographed with
 // `BIKINI_CAPTURE` and no job running. Shape: { characters?: { [id]: Partial<CharacterView> },
 // orders?: OrderLine[], fuelSign?: FuelSign }. Unset in normal runs → no-op.
-type Fixture = { wake?: TownSnapshot["wake"]; sleep?: TownSnapshot["sleep"]; morning?: MorningPage[]; characters?: Record<string, Partial<TownSnapshot["characters"][number]>>; orders?: TownSnapshot["orders"]; fuelSign?: FuelSign | null; pointerUrl?: string; window?: Partial<WindowView>; towns?: TownTab[]; townName?: string; addingTown?: AddingTown; booth?: BoothView | null; mail?: MailView | null; jira?: JiraView | null; notebook?: NotebookView | null; showTell?: ShowTellView | null };
+type Fixture = { wake?: TownSnapshot["wake"]; sleep?: TownSnapshot["sleep"]; morning?: MorningPage[]; characters?: Record<string, Partial<TownSnapshot["characters"][number]>>; orders?: TownSnapshot["orders"]; fuelSign?: FuelSign | null; pointerUrl?: string; window?: Partial<WindowView>; towns?: TownTab[]; townName?: string; addingTown?: AddingTown; booth?: BoothView | null; mail?: MailView | null; jira?: JiraView | null; notebook?: NotebookView | null; showTell?: ShowTellView | null; standup?: StandupView | null };
 let fixture: Fixture | null | undefined;
 function loadFixture(): Fixture | null {
   if (fixture === undefined) {
@@ -1747,7 +1783,7 @@ let winShown = false;
 function watchNow(): WatchState {
   // Dev/screenshot hook only: a photo is taken whoever is (not) looking — with
   // the screen locked the window counts as away and the page was never drawn.
-  if (process.env.BIKINI_CAPTURE) return "watched";
+  if (process.env.BIKINI_CAPTURE || process.env.BIKINI_WATCHED) return "watched"; // BIKINI_WATCHED: CDP drives of a throwaway town
   return watchState({ shown: winShown, minimized: winAlive() && win!.isMinimized(), focused: winAlive() && win!.isFocused() });
 }
 /** Someone started or stopped looking: tell the page at once, whatever was held
@@ -1991,6 +2027,12 @@ async function handleIntent(intent: Intent): Promise<void> {
       if (currentTownPath) await handOffJira(currentTownPath, intent.id, intent.characterId);
       break;
 
+    case "standupSeen":
+      await standupSeen();
+      break;
+    case "standupShow":
+      standupAsked = true; pushSnapshot();
+      break;
     case "showTellAnswered":
       if (currentTownPath) showTellAnswered(currentTownPath, String(intent.key || ""), Number(intent.picked));
       break;

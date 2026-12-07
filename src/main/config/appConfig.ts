@@ -24,6 +24,8 @@ export interface AppConfigData {
   calm: "auto" | "on" | "off";
   /** Sleep mode (the moon button): epoch ms it was switched on, or 0 when off. Survives a relaunch. */
   sleepSince: number;
+  /** The stand-up card: the Kyiv day ("2026-12-08") he last closed it, or null. */
+  standupSeenDay: string | null;
   /** Bypass permissions — characters never stop to ask (Maksym's preference). */
   bypassPermissions: boolean;
   /** Gate S&R serving: when true, finishing only LOGS the push/PR (fires nothing). */
@@ -50,6 +52,7 @@ const DEFAULTS: AppConfigData = {
   muted: false,
   calm: "auto",
   sleepSince: 0,
+  standupSeenDay: null,
   bypassPermissions: true,
   srDryRun: true,
   telegramToken: null,

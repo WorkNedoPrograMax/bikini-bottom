@@ -593,9 +593,19 @@ export interface TownSnapshot {
   notebook: NotebookView | null;
   /** Show and tell: the oldest card Maksym has not answered, over the whole street (null: none waiting). */
   showTell?: ShowTellView | null;
+  /** The stand-up card (11:45 Kyiv on weekdays), or null. */
+  standup?: StandupView | null;
 }
 
 /** A finished ticket's card, as the screen draws it (pictures as data: URLs). */
+export interface StandupView {
+  /** The Kyiv day it is for, "2026-12-08". */
+  day: string;
+  done: { key: string | null; who: string; text: string }[];
+  doing: { key: string | null; who: string; text: string }[];
+  blocked: { key: string | null; who: string; text: string }[];
+}
+
 export interface ShowTellView {
   key: string;
   characterId: CharacterId;
@@ -690,6 +700,9 @@ export type Intent =
   | { type: "notebookCopied"; key: string; copied: boolean }
   // Show and tell: Maksym answered a card's question (index picked) — the card goes.
   | { type: "showTellAnswered"; key: string; picked: number }
+  // The stand-up card: he read it (or asked for it now, any time).
+  | { type: "standupSeen" }
+  | { type: "standupShow" }
   // …and asks a character to write the lines for what moved before (days back: 1 today, 2 since yesterday, 7 this week).
   | { type: "notebookCatchUp"; days: number; characterId: CharacterId };
 
