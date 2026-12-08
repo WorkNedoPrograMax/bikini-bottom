@@ -40,13 +40,14 @@ const NOTEBOOK_NOTE = " MAKSYM'S NOTEBOOK: the moment you move a ticket to Code 
 import { shouldLand, type Landing, type DeviceSpec } from "../config/townProfile";
 import { setupNote, setupActivity, type LaneSetup, type SetupReport } from "../domain/laneSetup";
 import { runSetup, setupDue, loadReport } from "./laneSetup";
-import { Switchboard, Bedtime, PHONE_ORDER, boothStep, heavyCommand, QUIET_MAX_MIN, phoneMatch, phoneTarget, FORBIDDEN_REASON, LEFT_REASON, DEFAULT_MAX_HOLD_MIN, DEFAULT_SLEEP_AFTER_MIN, type PhoneKey } from "../domain/booth";
+import { Switchboard, Bedtime, PHONE_ORDER, boothStep, heavyCommand, QUIET_MAX_MIN, phoneTarget, FORBIDDEN_REASON, LEFT_REASON, DEFAULT_MAX_HOLD_MIN, DEFAULT_SLEEP_AFTER_MIN, type PhoneKey } from "../domain/booth";
 import { wakeAndroid, wakeIos, sleepAndroid, sleepIos, androidSerial } from "./phone";
 import { isStrayWorktree, STRAY_WORKTREE_REASON, STAY_IN_LANE_NOTE } from "../domain/stayInLane";
 import { reviewOnlyRefusal, postReviewArgs, REVIEW_ONLY_REASON, REVIEW_ONLY_NOTE } from "../domain/reviewOnly";
 import { runGh } from "./gh";
 import { laneSettings } from "../domain/laneConnectors";
 import { withPinnedHelper } from "../domain/helperModel";
+import { SCOUT_PATIENCE_MS, SCOUT_START_GRACE_MS, scoutVerdict } from "../domain/wake";
 import { handoverVerdict, handoverMessage, compactDue, mainCallCtx, COMPACT_COMMAND, HANDOVER_SAVED_REPLY, STAGE_NOTE, stageModelKind, nextStage, forcedHandoverDue, brakeDue, breakNoteDue, memoryVerdict, NOTE_REQUEST, BRAKE_NOTE, MEMORY_SAVED_REPLY, BREAK_IDLE_MS, type Handover, type Stage, type NoteAsk } from "../domain/handover";
 import { REVIEWER_IDS, ROSTER } from "../config/roster";
 import { sleepStep, nightRefusal, refusalReason, askReply, openEntries, applyNotes, addDid, noteProblem, morningPage, morningBubble, SLEEP_MARK, SLEEP_NOTE, SLEEP_TICK_MS, PERMISSION_REFUSAL, DIAGNOSIS_PROMPT, type NightEntry, type NightNote, type SleepAction } from "../domain/sleep";
@@ -208,7 +209,7 @@ function makePump(): Pump {
       queue.push({ type: "user", message: { role: "user", content }, parent_tool_use_id: null });
       kick();
     },
-    end() { done = true; kick(); },
+    end() { done = true; queue.length = 0; kick(); },
     closed() { return done; },
   };
 }
@@ -363,6 +364,9 @@ const READ_TOOLS = ["Read", "Glob", "Grep", "TodoWrite", "NotebookRead"];
 const denyReviewOnly = (why: string) => ({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: `${REVIEW_ONLY_REASON} Refused because ${why}. Change that piece once; if it is refused again, stop and say so in your report.` } } as const);
 const DENY_PHONE = { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: FORBIDDEN_REASON } } as const;
 const DENY_LEFT = { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: LEFT_REASON } } as const;
+const denyPhoneCommand = (reason: string) => ({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } } as const);
+const DENY_EXPIRED = denyPhoneCommand("This phone hold is ending. Wait for the active command to stop, then request the phone again.");
+const DENY_BUSY = denyPhoneCommand("You have a command running on the other phone. Wait for it to finish before switching.");
 // Stay in your lane: a character never makes another worktree (domain/stayInLane.ts).
 const DENY_WORKTREE = { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: STRAY_WORKTREE_REASON } } as const;
 // The booth's clock: settle the door every few seconds while anyone is at it
@@ -427,7 +431,10 @@ interface Lane {
   lastPrompt: string | null;
   abort: AbortController | null;
   cancelled: boolean;
-  superseded: boolean; // this turn was interrupted by a newer one — don't burn it
+  attempt: number;
+  starting: { text: string; attachments?: Attachment[] }[] | null;
+  preparing: Promise<string | null> | null;
+  phoneCommands: Map<string, () => void>;
   resumedSession: boolean; // did THIS session open with a cold resume (vs warm)?
   turnsThisSession: number; // turns answered since this session opened (1 = first)
   lastCallCtx: number;      // context size of the LATEST single model call (input+cache read+cache write) — the true "memory" size
@@ -610,6 +617,9 @@ export interface NotebookSupport {
 /** Every town's lane manager in this app — so "quiet while testing" sees a phone
  *  test in ANY town (the backend town's pytest loads the same Mac). */
 const MANAGERS = new Set<LaneManager>();
+let limitProbe: { lane: Lane; attempt: number; since: number } | null = null;
+let autoResumeAfter = 0;
+const AUTO_RESUME_GAP_MS = 15_000;
 /** How often a waiting heavy command looks again. */
 const QUIET_POLL_MS = 5_000;
 
@@ -688,6 +698,9 @@ export class LaneManager {
       }
       if (dropped) void fs.writeFile(this.sessionsFile, JSON.stringify(this.loaded), "utf8").catch(() => {});
     } catch { this.loaded = {}; }
+    for (const { id } of ROSTER) {
+      if (this.loaded[id]?.current?.limitedUntil) this.lane(id);
+    }
   }
 
   private sessionsFile: string;
@@ -701,6 +714,7 @@ export class LaneManager {
   private boothTicker: ReturnType<typeof setInterval> | null = null;
   /** "The test phone did not start — check the iPhone 17 in Simulator", or null. */
   private phoneWarning: string | null = null;
+  private unconfirmedPhoneStop: Lane["phoneCommands"] | null = null;
   /** Which phone is awake and since when it has sat unheld (the street's
    *  "(asleep)" tag, and the bedtime). Both sleep until a job needs them; the
    *  town checks on open and after each wake, and puts an unused one to sleep. */
@@ -732,7 +746,10 @@ export class LaneManager {
     const devKey: PhoneKey = this.device.kind === "ios-simulator" ? "ios" : "android";
     const name = `${this.device.name}${tag(devKey)}` + (this.android ? ` + ${this.android.name}${tag("android")}` : "");
     const first = doors.find((d) => d.holder) ?? doors[0];
-    return { name, holder: first?.holder ?? null, since: first?.since ?? 0, queue: v.queue as CharacterId[], warning: this.phoneWarning, doors };
+    const warning = this.unconfirmedPhoneStop
+      ? `The ${first?.name ?? "phone"} is still reserved for ${first?.holder ?? "the previous job"}. The SDK did not confirm its command stopped, so the next tester is waiting.`
+      : this.phoneWarning;
+    return { name, holder: first?.holder ?? null, since: first?.since ?? 0, queue: v.queue as CharacterId[], warning, doors };
   }
   /** The town found a phone off or broken — say so on the street (null clears it). */
   setPhoneWarning(text: string | null): void { this.phoneWarning = text; this.onChange(); }
@@ -786,16 +803,20 @@ export class LaneManager {
    *  the holder keeps the booth while it boots (a minute or two cold). Always
    *  looks, even when last seen awake (Maksym may have closed it). Null when
    *  it is awake; else a one-line reason the command must not run. */
-  private async ensurePhone(id: CharacterId, l: Lane, k: PhoneKey, spec: DeviceSpec): Promise<string | null> {
+  private async ensurePhone(id: CharacterId, l: Lane, k: PhoneKey, spec: DeviceSpec, current: () => boolean): Promise<string | null> {
     const kind = k === "android" ? "emulator" : "simulator";
     // One phone at a time: the other phone goes to sleep before this one wakes
     // (the switchboard guarantees nobody holds it now).
     const other: PhoneKey = k === "ios" ? "android" : "ios";
+    if (this.napping.has(k)) return "This test phone is shutting down. Retry once it has stopped.";
     if (this.bedtime.isAwake(other) && this.specFor(other)) await this.putToSleep(other, "is not the phone in use (one phone at a time)");
+    if (!current()) return LEFT_REASON;
+    if (this.bedtime.isAwake(other)) return "The other test phone is still awake. Retry after it goes to sleep.";
     l.activity = `waking the ${spec.name}…`; this.onChange();
     log("booth", `${id} needs the ${k === "android" ? "Android phone" : "iPhone"}`, { id: spec.id });
     const r = k === "android" ? await wakeAndroid(spec.id) : await wakeIos(spec.id);
     if (k === "android") this.setAndroidOn(r.ok); else this.setIosOn(r.ok);
+    if (!current()) return LEFT_REASON;
     if (r.ok) {
       if (this.phoneWarning?.includes(spec.name)) this.setPhoneWarning(null);
       l.activity = "on the phone…"; this.onChange();
@@ -815,11 +836,11 @@ export class LaneManager {
    *  end. Safe to call when the lane was never at the booth. */
   private leaveBooth(id: CharacterId): void {
     const l = this.lane(id);
-    const rel = this.board.release(id);
     this.board.abandon(id);
+    const rel = this.board.release(id);
     for (const r of rel) log("booth", `${id} hung up the ${r.phone}`, { queue: this.board.view().queue });
     if (rel.length) this.onChange(); // whoever was next may have stepped in
-    if (l.booth !== null || l.phone !== null) { l.booth = null; l.phone = null; this.onChange(); }
+    if (!this.board.holding(id) && (l.booth !== null || l.phone !== null)) { l.booth = null; l.phone = null; this.onChange(); }
   }
   /** Who is running a phone command right now in any town, other than this
    *  character itself (display name), or null. */
@@ -833,17 +854,18 @@ export class LaneManager {
   /** Quiet while testing (domain/booth.ts heavyCommand): hold a heavy command
    *  until no other character is running a phone command, at most QUIET_MAX_MIN,
    *  or until the job ends. Then it runs as asked — never refused. */
-  private async waitForQuiet(id: CharacterId, l: Lane): Promise<void> {
+  private async waitForQuiet(id: CharacterId, l: Lane, current: () => boolean): Promise<void> {
     let tester = this.phoneTestElsewhere(id);
     if (!tester) return;
     const t0 = Date.now(), prev = l.activity;
     log("booth", `${id} holds a heavy command while ${tester} tests on a phone`);
     this.clearWatchdog(l);
-    while (tester && Date.now() - t0 < QUIET_MAX_MIN * 60_000 && !l.abort?.signal.aborted) {
+    while (tester && Date.now() - t0 < QUIET_MAX_MIN * 60_000 && current()) {
       l.activity = `waiting — ${tester} is testing on the phone…`; this.onChange();
       await new Promise((r) => setTimeout(r, QUIET_POLL_MS));
       tester = this.phoneTestElsewhere(id);
     }
+    if (!current()) return;
     log("booth", `${id} heavy command goes after ${Math.round((Date.now() - t0) / 1000)} s`, { stillTesting: tester });
     l.activity = prev; this.onChange();
     if (l.working) this.armWatchdog(id);
@@ -855,25 +877,30 @@ export class LaneManager {
   private armBoothTicker(): void {
     if (this.boothTicker) return;
     this.boothTicker = setInterval(() => {
-      for (const rel of this.board.settle(Date.now())) {
-        const l = this.lanes.get(rel.id as CharacterId);
-        const spec = this.specFor(rel.phone);
-        if (l) {
-          l.booth = null; l.phone = null;
-          if (l.working) l.phoneLost = `The town took the ${spec?.name ?? rel.phone} from you (${rel.reason === "maxHold" ? `you had it ${this.device?.maxHoldMin ?? DEFAULT_MAX_HOLD_MIN} min` : "you were quiet while someone waited"}) and another lane may have put ITS build on it. You have a phone again now, but this command was NOT run: reinstall YOUR build first, then run it again.`;
-          if (rel.reason === "maxHold") {
-            l.note = `Handed the ${spec?.name ?? "phone"} over after ${this.device?.maxHoldMin ?? DEFAULT_MAX_HOLD_MIN} min`; l.noteAt = Date.now();
-            this.persist();
-          }
-        }
-        log("booth", `${rel.id} released the ${rel.phone} (${rel.reason})`, { queue: this.board.view().queue });
-      }
+      this.phoneReleased(this.board.settle());
       // A lane that stepped in from the line has its place updated by the hook
       // that was waiting; here we only keep the street's minutes ticking.
       if (this.board.isEmpty() && this.boothTicker) { clearInterval(this.boothTicker); this.boothTicker = null; }
       this.onChange();
     }, BOOTH_TICK_MS);
     this.boothTicker.unref?.();
+  }
+
+  private phoneReleased(releases: ReturnType<Switchboard["settle"]>): void {
+    for (const rel of releases) {
+      const l = this.lanes.get(rel.id as CharacterId);
+      const spec = this.specFor(rel.phone);
+      if (l) {
+        l.booth = null; l.phone = null;
+        if (l.working && (rel.reason === "maxHold" || rel.reason === "grace")) l.phoneLost = `The town took the ${spec?.name ?? rel.phone} from you (${rel.reason === "maxHold" ? `you had it ${this.device?.maxHoldMin ?? DEFAULT_MAX_HOLD_MIN} min` : "you were quiet while someone waited"}) and another lane may have put ITS build on it. You have a phone again now, but this command was NOT run: reinstall YOUR build first, then run it again.`;
+        if (rel.reason === "maxHold") {
+          l.note = `Handed the ${spec?.name ?? "phone"} over after ${this.device?.maxHoldMin ?? DEFAULT_MAX_HOLD_MIN} min`; l.noteAt = Date.now();
+          this.persist();
+        }
+      }
+      log("booth", `${rel.id} released the ${rel.phone} (${rel.reason})`, { queue: this.board.view().queue });
+    }
+    if (releases.length) this.onChange();
   }
 
   // Reserve light: Claude's usage windows are per ACCOUNT, not per character, so
@@ -933,7 +960,7 @@ export class LaneManager {
       l = this.lanes.set(id, {
         conversation: cur?.conversation ?? [], working: false, burned: false, paused: false,
         sessionId: cur?.sessionId ?? null, lastPrompt: cur?.lastPrompt ?? null,
-        abort: null, cancelled: false, superseded: false,
+        abort: null, cancelled: false, attempt: 0, starting: null, preparing: null, phoneCommands: new Map(),
         resumedSession: false, turnsThisSession: 0, lastCallCtx: 0,
         handover: cur?.handover ?? null, handovers: cur?.handovers ?? 0, stage: cur?.stage ?? null,
         noteAsk: null, sessionBaseCtx: 0, noteTry: 0, braked: false, breakTimer: null, afterNote: null,
@@ -953,14 +980,13 @@ export class LaneManager {
       }).get(id)!;
       // Closed the app while waiting out a usage limit? Keep waiting — and keep
       // the promise to pick up by ourselves when it resets.
-      if (l.limitedUntil > Date.now()) { l.paused = true; this.scheduleLimitResume(id); }
-      else l.limitedUntil = 0;
+      if (l.limitedUntil > 0) { l.paused = true; this.scheduleLimitResume(id); }
     }
     return l;
   }
 
   /** Epoch ms Claude's usage limit resets for this character (0 = not limited). */
-  limitedUntil(id: CharacterId): number { const l = this.lane(id); return l.limitedUntil > Date.now() ? l.limitedUntil : 0; }
+  limitedUntil(id: CharacterId): number { return this.lane(id).limitedUntil; }
 
   /** The working/waiting clocks: switch what's being counted, banking the time
    *  spent in the phase that just ended. Waiting = idle/asking/paused, i.e. the
@@ -1018,7 +1044,7 @@ export class LaneManager {
       taskStartedAt: l.taskStartedAt,
       taskTokens: l.taskTokens,
       beatAt: l.beatAt,
-      limitedUntil: l.limitedUntil > Date.now() ? l.limitedUntil : 0,
+      limitedUntil: l.limitedUntil,
       // Stats with the CURRENT phase's elapsed time folded in, so the clocks tick.
       jobStats: (() => {
         const s = { ...l.stats };
@@ -1104,6 +1130,10 @@ export class LaneManager {
     // A new Job starts a fresh conversation — end any live session and archive
     // the old one so it can be reopened later (FR-13; past-sessions follow-up).
     this.endSession(l);
+    this.leaveBooth(id);
+    this.clearWatchdog(l);
+    const starting: NonNullable<Lane["starting"]> = [];
+    l.starting = starting;
     if (l.conversation.length) {
       const firstYou = l.conversation.find((m) => m.from === "you");
       l.archive.push({
@@ -1125,12 +1155,23 @@ export class LaneManager {
     l.handover = null; l.handovers = 0; l.stage = null; // …and owes nothing to the last order's stages
     l.afterNote = null; // a new order replaces anything still queued
     this.clearLimit(l); // a new order never inherits an old limit hold
-    // Remember the main-line commit this Job builds on (for landing/undo, AD-5).
-    try { l.baseSha = await headSha(this.projectPath); } catch { l.baseSha = null; }
+    l.phoneLost = null;
+    l.working = true; l.paused = false; l.burned = false; l.cancelled = false;
+    l.baseSha = null;
     l.servedTip = null; l.served = false; l.sentBack = false; l.collision = false;
-    await this.log.append({ type: "JobHandedOut", id, prompt });
+    const [, baseSha] = await Promise.all([
+      this.log.append({ type: "JobHandedOut", id, prompt }),
+      headSha(this.projectPath).catch(() => null),
+    ]);
+    if (l.starting !== starting) return;
+    l.baseSha = baseSha;
     this.onCue(id, "start"); // first order of this session
-    void this.send(id, prompt, false, attachments);
+    await this.send(id, prompt, false, attachments);
+    while (l.starting === starting && starting.length) {
+      const next = starting.shift()!;
+      await this.send(id, next.text, false, next.attachments);
+    }
+    if (l.starting === starting) l.starting = null;
   }
 
   /** A follow-up. If a live session is running, the message is INJECTED into it
@@ -1142,6 +1183,7 @@ export class LaneManager {
     l.burned = false;
     this.attended(l);
     this.onChange();
+    if (l.starting) { l.starting.push({ text: prompt, attachments }); return; }
     void this.send(id, prompt, false, attachments);
   }
 
@@ -1222,7 +1264,7 @@ export class LaneManager {
     const live = !!l.pump;
     return sleepStep({
       working: l.working, asking: live && l.pendingChoice !== null, permission: live && l.pending !== null,
-      paused: l.paused, burned: l.burned, limited: l.limitedUntil > now, waitSince: l.waitSince, night: l.night, recovery: l.recovery,
+      paused: l.paused, burned: l.burned, limited: l.limitedUntil > 0, waitSince: l.waitSince, night: l.night, recovery: l.recovery,
     }, this.moon, now);
   }
   /** Look at every lane and carry on what sleep mode covers. */
@@ -1322,21 +1364,43 @@ export class LaneManager {
   private async pauseForLimit(id: CharacterId, seen: { resetsAt: number; text: string }): Promise<void> {
     const l = this.lane(id);
     const resetsAt = seen.resetsAt > Date.now() ? seen.resetsAt : Date.now() + LIMIT_FALLBACK_MS;
+    this.recordAccountLimit(l, resetsAt);
     l.limitSeen = null;
     l.limitedUntil = resetsAt;
     l.stats.limitHits++;
     this.endSession(l);
+    const attempt = l.attempt;
     l.paused = true; l.burned = false; l.working = false; l.activity = null; l.agents.clear();
     this.clearWatchdog(l);
     this.setPhase(l, "waiting");
     this.leaveBooth(id); // a limit hold hands the phone over
     l.conversation.push({ from: "them", text: `⏳ Claude's usage limit is used up for now — it resets at ${fmtClock(resetsAt)}. I'm holding my place and will pick up again by myself right after; nothing is lost. (Scrap it if you'd rather drop this order.)` });
     log("limit", `${id} paused — usage limit`, { resetsAt: new Date(resetsAt).toISOString(), hits: l.stats.limitHits, seen: seen.text.slice(0, 80) });
-    await this.log.append({ type: "CharacterStateChanged", id, state: "calling" });
-    this.onCue(id, "ready"); // so the phone hears about it (main.ts words it as a limit, not a snag)
     this.scheduleLimitResume(id);
     this.persist();
+    await this.log.append({ type: "CharacterStateChanged", id, state: "calling" });
+    if (l.attempt !== attempt) return;
+    this.onCue(id, "ready"); // so the phone hears about it (main.ts words it as a limit, not a snag)
     this.onChange();
+  }
+
+  private recordAccountLimit(probe: Lane, resetsAt: number): void {
+    if (resetsAt <= Date.now()) resetsAt = Date.now() + LIMIT_FALLBACK_MS;
+    // The account limit applies across towns. Store the new deadline on the
+    // other parked lanes so they keep waiting even if the app closes.
+    autoResumeAfter = Math.max(autoResumeAfter, resetsAt + LIMIT_RESUME_SLACK_MS);
+    for (const manager of MANAGERS) manager.deferLimitHolds(probe, resetsAt);
+  }
+
+  private deferLimitHolds(probe: Lane, resetsAt: number): void {
+    let changed = false;
+    for (const [id, l] of this.lanes) {
+      if (l === probe || !l.paused || !l.limitedUntil || l.limitedUntil >= resetsAt) continue;
+      l.limitedUntil = resetsAt;
+      this.scheduleLimitResume(id);
+      changed = true;
+    }
+    if (changed) { this.persist(); this.onChange(); }
   }
 
   /** Arm the auto-resume for a limit hold: a beat after the reset, carry on.
@@ -1346,8 +1410,9 @@ export class LaneManager {
   private scheduleLimitResume(id: CharacterId): void {
     const l = this.lane(id);
     if (l.limitTimer) clearTimeout(l.limitTimer);
-    const delay = Math.max(15_000, l.limitedUntil - Date.now() + LIMIT_RESUME_SLACK_MS);
+    const delay = Math.min(2_147_483_647, Math.max(15_000, l.limitedUntil - Date.now() + LIMIT_RESUME_SLACK_MS));
     l.limitTimer = setTimeout(() => { l.limitTimer = null; this.resumeAfterLimit(id); }, delay);
+    l.limitTimer.unref?.();
     if (!this.limitSweep) {
       this.limitSweep = setInterval(() => {
         let anyHeld = false;
@@ -1358,6 +1423,7 @@ export class LaneManager {
         }
         if (!anyHeld && this.limitSweep) { clearInterval(this.limitSweep); this.limitSweep = null; }
       }, 30_000);
+      this.limitSweep.unref?.();
     }
   }
   private limitSweep: ReturnType<typeof setInterval> | null = null;
@@ -1365,14 +1431,24 @@ export class LaneManager {
   /** The limit has reset → carry on where we left off. Idempotent. */
   private resumeAfterLimit(id: CharacterId): void {
     const l = this.lane(id);
-    if (!l.paused || !l.limitedUntil) return; // scrapped / resumed by hand meanwhile
-    if (Date.now() < l.limitedUntil) return;   // not yet
+    if (!l.paused || !l.limitedUntil || l.working || l.pending || l.pendingChoice) return;
+    const now = Date.now();
+    const probe = limitProbe;
+    const current = probe && probe.lane.attempt === probe.attempt ? probe : null;
+    const verdict = current ? scoutVerdict(current.lane, now - current.since) : "gone";
+    if (now < Math.max(l.limitedUntil + LIMIT_RESUME_SLACK_MS, autoResumeAfter) || verdict === "waiting") {
+      if (!l.limitTimer) this.scheduleLimitResume(id);
+      return;
+    }
+    autoResumeAfter = now + AUTO_RESUME_GAP_MS;
     this.clearLimit(l);
     l.paused = false;
+    l.spoke = false;
     l.conversation.push({ from: "them", text: "🔔 Claude's limit has reset — picking up right where I left off." });
     log("limit", `${id} limit reset — resuming`);
     this.onChange();
     void this.send(id, "Continue from where you left off and finish what you were doing.", false);
+    limitProbe = { lane: l, attempt: l.attempt, since: now };
   }
 
   /** Once per job: when an order has grown long/heavy, say so in chat and point
@@ -1397,6 +1473,7 @@ export class LaneManager {
    *  only ever ONE session per character, so messages queue/inject in order. */
   private async send(id: CharacterId, text: string, fresh: boolean, attachments?: Attachment[]): Promise<void> {
     const l = this.lane(id);
+    const pendingWorkspace = l.pump && !l.pump.closed() ? l.preparing : null;
     // Idle = between messages: not mid-turn and not in the quiet wait after one.
     const busy = l.working || l.awaitingIdle;
     if (l.breakTimer) { clearTimeout(l.breakTimer); l.breakTimer = null; } // he is back before the break note
@@ -1433,9 +1510,14 @@ export class LaneManager {
       // (its catch/finally) can never take the phone away from its successor.
       this.leaveBooth(id);
       const resume = !fresh && !!l.sessionId;
+      l.attempt++;
       l.pump = makePump();
-      l.sessionLoop = this.runSession(id, l.pump, resume);
+      l.abort = new AbortController();
+      l.phoneCommands = new Map();
+      l.sessionLoop = this.runSession(id, l.pump, resume, l.abort, l.phoneCommands);
     }
+    const pump = l.pump;
+    const abort = l.abort;
     l.outstanding++;
     l.working = true; l.burned = false; l.paused = false; l.cancelled = false; l.awaitingIdle = false;
     l.limitSeen = null; // a fresh turn starts with a clean slate (no stale limit flag from an old turn)
@@ -1454,21 +1536,23 @@ export class LaneManager {
     // (referenced by path so the character opens them with its tools — works for
     // ANY file type: PDFs, logs, CSVs, code, etc.).
     const { blocks, textSuffix } = await this.prepareAttachments(id, attachments);
+    if (pendingWorkspace) await pendingWorkspace.catch(() => {});
+    if (l.pump !== pump || abort?.signal.aborted || pump.closed()) return;
     if (compact) {
       const ctx = l.lastCallCtx || l.stats.ctxTokens || 0;
       log("handover", `${id} compacting before the next message`, { ctx });
       l.conversation.push({ from: "them", text: `🧹 My memory for this order had grown to ${Math.round(ctx / 1000)}k tokens — tidying it into a summary first, so the next steps are cheaper. Nothing is lost.`, tool: true });
-      l.pump.push(COMPACT_COMMAND);
+      pump.push(COMPACT_COMMAND);
       l.outstanding++; // the compaction answers with a result of its own
     }
-    l.pump.push(text + textSuffix, blocks);
+    pump.push(text + textSuffix, blocks);
     this.armWatchdog(id);
     // AWAIT the state event before pushing a snapshot — the event log persists
     // asynchronously, so a fire-and-forget append would let the snapshot render
     // the OLD state (street icon stuck on idle while the chat is actually
     // working). Awaiting keeps the street icon in sync with the session.
     await this.log.append({ type: "CharacterStateChanged", id, state: "working" });
-    this.onChange();
+    if (l.pump === pump) this.onChange();
   }
 
   /** A stage ended with a hand-over → close that session and open a fresh one
@@ -1575,10 +1659,11 @@ export class LaneManager {
       const wt = await this.worktreeFor(id);
       const dir = path.join(wt, ".bikini-attachments");
       await fs.mkdir(dir, { recursive: true });
+      const batch = await fs.mkdtemp(path.join(dir, "message-"));
       let i = 0;
       for (const a of atts) {
         const base = (a.name || "file").replace(/[^\w.\-]+/g, "_").slice(-80) || "file";
-        const full = path.join(dir, `${i++}-${base}`);
+        const full = path.join(batch, `${i++}-${base}`);
         await fs.writeFile(full, Buffer.from(a.data, "base64"));
         saved.push(full);
       }
@@ -1597,14 +1682,39 @@ export class LaneManager {
 
   /** Tear down a character's live session (scrap, new job, or shutdown). */
   private endSession(l: Lane): void {
+    const { abort, sdkQuery, phoneCommands } = l;
+    l.attempt++;
+    l.starting = null;
     if (l.pump && !l.pump.closed()) l.pump.end();
-    try { l.sdkQuery?.interrupt?.(); } catch { /* best effort */ }
-    l.abort?.abort();
-    l.pump = null; l.sdkQuery = null; l.outstanding = 0; l.awaitingIdle = false;
+    l.pump = null; l.abort = null; l.sdkQuery = null; l.outstanding = 0; l.awaitingIdle = false;
+    if (l.pending) { l.pending.resolve(DENY); l.pending = null; }
+    if (l.pendingChoice) { l.pendingChoice.resolve("(cancelled — no answer)"); l.pendingChoice = null; }
+    if (phoneCommands.size && sdkQuery?.interrupt) {
+      // Ask the SDK to stop the tool before closing its transport. Abort alone
+      // does not prove the command stopped. A failed receipt leaves the lease
+      // with the command until a completion/failure hook arrives.
+      const unconfirmed = () => this.warnUnconfirmedPhoneStop(phoneCommands);
+      const timeout = setTimeout(() => { unconfirmed(); abort?.abort(); }, 10_000);
+      timeout.unref?.();
+      void Promise.resolve().then(() => sdkQuery.interrupt()).then(() => {
+        abort?.abort();
+        for (const finish of phoneCommands.values()) finish();
+      }, unconfirmed).finally(() => { clearTimeout(timeout); abort?.abort(); });
+    } else {
+      this.warnUnconfirmedPhoneStop(phoneCommands);
+      abort?.abort();
+    }
     if (l.idleTimer) { clearTimeout(l.idleTimer); l.idleTimer = null; }
     // Whatever the town's hand-over knew was about this session.
     l.noteAsk = null; l.sessionBaseCtx = 0; l.noteTry = 0; l.braked = false;
     if (l.breakTimer) { clearTimeout(l.breakTimer); l.breakTimer = null; }
+  }
+
+  private warnUnconfirmedPhoneStop(commands: Lane["phoneCommands"]): void {
+    if (!commands.size || this.unconfirmedPhoneStop === commands) return;
+    this.unconfirmedPhoneStop = commands;
+    log("booth", "phone still reserved — SDK did not confirm command stop", { holder: this.board.testing(), commands: commands.size });
+    this.onChange();
   }
 
   /** Scrap a burned/paused order → back to Idle. Ends the live session. */
@@ -1617,7 +1727,7 @@ export class LaneManager {
     this.clearWatchdog(l);
     this.setPhase(l, "waiting");
     this.leaveBooth(id); // scrapped → off the phone, out of the queue
-    void this.parkReviewer(id);
+    this.parkAfterAttempt(id);
     l.note = null; l.noteAt = 0; // nothing to report about a scrapped order
     l.handover = null; l.stage = null; // …and no stage to hand over
     l.afterNote = null;
@@ -1643,7 +1753,7 @@ export class LaneManager {
     this.clearWatchdog(l);
     this.setPhase(l, "waiting");
     this.leaveBooth(id); // cancelled → off the phone, out of the queue
-    void this.parkReviewer(id);
+    this.parkAfterAttempt(id);
     l.conversation.push({ from: "them", text: "Okay — I stopped. Nothing was left half-done." });
     await this.log.append({ type: "CharacterStateChanged", id, state: "idle" });
     this.persist();
@@ -1667,7 +1777,7 @@ export class LaneManager {
    *  a ticket are remembered (id → name); a move that reached review (by its
    *  name, or by the ticket's column when the town has a Jira token and the
    *  name is unknown) makes the line owed and returns the ask for the model. */
-  private async jiraMoveSeen(id: CharacterId, l: Lane, toolName: string, toolInput: unknown, toolResponse: unknown): Promise<string | null> {
+  private async jiraMoveSeen(id: CharacterId, l: Lane, toolName: string, toolInput: unknown, toolResponse: unknown, current: () => boolean): Promise<string | null> {
     if (!this.notebook) return null;
     const offered = jiraTransitionsOf(toolName, toolInput, toolResponse);
     if (offered) { l.jiraMoves.set(offered.key, { ...(l.jiraMoves.get(offered.key) || {}), ...offered.names }); return null; }
@@ -1679,7 +1789,7 @@ export class LaneManager {
     const name = move.transitionId ? l.jiraMoves.get(move.key)?.[move.transitionId] ?? null : null;
     let reached = name ? reachedReview(name) : null;
     if (reached === null) { const col = await this.notebook.statusOf(move.key); reached = col ? reachedReview(col) : null; log("lane", `${id} notebook: move name unknown, asked Jira`, { key: move.key, column: col }); }
-    if (!reached) return null;
+    if (!current() || !reached) return null;
     this.notebook.pending(move.key, id);
     return nudgeText(move.key);
   }
@@ -1688,10 +1798,11 @@ export class LaneManager {
    *  serves never race. Sets served / collision and narrates the outcome. */
   private integrate(id: CharacterId, strategy?: "mine" | "theirs"): Promise<void> {
     const l = this.lane(id);
+    const attempt = l.attempt;
     const adoption = this.adopt?.adoptionFor(id);
     this.integrateChain = this.integrateChain.then(async () => {
       try {
-        if (!shouldLand(this.landing, !!adoption)) {
+        if (l.attempt !== attempt || !shouldLand(this.landing, !!adoption)) {
           // Adopted lane, or a town whose landing is "none": Bikini does NOT
           // manage git or PRs. The repo's own instructions/skills (and the session
           // itself) decide commits, branches, and PRs. "Finish" here just means
@@ -1699,6 +1810,7 @@ export class LaneManager {
           return;
         }
         const res = await serveJob(this.projectPath, id, l.lastPrompt || "your job", strategy);
+        if (l.attempt !== attempt) return;
         if (res.status === "served") {
           l.served = true; l.collision = false; l.servedTip = res.tip ?? null;
           l.conversation.push({ from: "them", text: "Served! Your work is in the project now — Send it back if you don't like it." });
@@ -1754,6 +1866,7 @@ export class LaneManager {
     if (index < 0 || index >= l.archive.length) return;
     const sess = l.archive[index];
     this.endSession(l); // stop whatever's live now
+    this.clearLimit(l);
     // Archive the current conversation (if it's a real, different one).
     if (l.conversation.length && l.conversation !== sess.messages && l.sessionId !== sess.sdkSessionId) {
       const firstYou = l.conversation.find((m) => m.from === "you");
@@ -1817,7 +1930,7 @@ export class LaneManager {
 
     const abort = new AbortController();
     try {
-      const q = query({
+      const q = this.queryFn({
         prompt,
         options: {
           cwd, model: MODEL, effort: EFFORT, maxTurns: 20, settingSources: SETTING_SOURCES, settings: laneSettingsFor(this.projectPath), disallowedTools: LANE_DISALLOWED_TOOLS, permissionMode: "default",
@@ -1876,13 +1989,16 @@ export class LaneManager {
     const l = this.lane(id);
     if (!l.pending) return;
     const resolve = l.pending.resolve;
+    const attempt = l.attempt;
     l.pending = null;
     this.attended(l);
     await this.log.append({ type: "PermissionAnswered", id, allow });
+    if (l.attempt !== attempt) { resolve(DENY); return; }
     l.conversation.push({ from: "you", text: allow ? "Allowed." : "Don't do that." });
     l.working = true;
     this.setPhase(l, "working");
     await this.log.append({ type: "CharacterStateChanged", id, state: "working" });
+    if (l.attempt !== attempt) { resolve(DENY); return; }
     this.persist();
     this.onChange();
     resolve(allow ? ALLOW : DENY);
@@ -1904,9 +2020,13 @@ export class LaneManager {
    *  (2026-11-10: a reply naming two pictures shown two hours before came out
    *  as two bare paths). */
   private async picturesWithFiles(l: Lane, text: string): Promise<{ images: string[]; files: string[] } | undefined> {
+    const attempt = l.attempt;
+    const evidence = l.pictureEvidence;
     let fresh: { file: string; mtime: number }[];
     try {
-      fresh = pickToShow(await findPictures(l.turnStartedAt, text), l.shownPictures, l.pictureEvidence, text);
+      const candidates = await findPictures(l.turnStartedAt, text);
+      if (l.attempt !== attempt || l.pictureEvidence !== evidence) return undefined;
+      fresh = pickToShow(candidates, l.shownPictures, evidence, text);
     } catch { return undefined; }
     if (!fresh.length) return undefined;
     const images: string[] = [], files: string[] = [];
@@ -1922,8 +2042,9 @@ export class LaneManager {
   /** At a turn's end: any picture made this turn that no bubble carried yet gets
    *  its own "here are the pictures" bubble, so nothing made for Maksym hides. */
   private async flushPictures(l: Lane): Promise<void> {
+    const attempt = l.attempt;
     const images = await this.picturesFor(l, "");
-    if (images) l.conversation.push({ from: "them", text: images.length === 1 ? "📸 Here's the picture I made for you:" : `📸 Here are the ${images.length} pictures I made for you:`, images });
+    if (images && l.attempt === attempt) l.conversation.push({ from: "them", text: images.length === 1 ? "📸 Here's the picture I made for you:" : `📸 Here are the ${images.length} pictures I made for you:`, images });
   }
 
   // The Character's `ask_maksym` tool called in. Pause it (Calling), show the
@@ -1932,6 +2053,7 @@ export class LaneManager {
   // continues) — so a question is a clean round-trip, not a failed tool.
   private async promptChoice(id: CharacterId, ask: AskChoice): Promise<string> {
     const l = this.lane(id);
+    const attempt = l.attempt;
     const q0 = ask.questions[0];
     // One question → its text in the bubble (the option buttons follow). A
     // BATCH → say how many; the panel titles each one.
@@ -1945,6 +2067,7 @@ export class LaneManager {
       : `${lead}${q0 ? q0.question : "I have a question."}`;
     // "Having seen the pictures…" — the pictures ride in the question bubble.
     const images = await this.picturesFor(l, `${ask.story || ""}\n${ask.questions.map((q) => q.question).join("\n")}`);
+    if (l.attempt !== attempt) return "(cancelled — no answer)";
     l.conversation.push({ from: "them", text: head, tool: true, images });
     l.working = false;
     l.stats.asks++;
@@ -1974,15 +2097,18 @@ export class LaneManager {
     const l = this.lane(id);
     if (!l.pendingChoice) return;
     const { ask, resolve } = l.pendingChoice;
+    const attempt = l.attempt;
     l.pendingChoice = null;
     this.attended(l);
     const shown = ask.questions.map((q, i) => answers[i] || "(no answer)").join(" · ");
     const { textSuffix } = await this.prepareAttachments(id, attachments, true); // images-as-files (tool result is text)
+    if (l.attempt !== attempt) { resolve("(cancelled — no answer)"); return; }
     l.conversation.push({ from: "you", text: shown, images: imageUrls(attachments), files: fileNames(attachments) });
     l.working = true;
     l.lastAskAnsweredAt = Date.now(); // anchors the ask cooldown (batch, don't drip)
     this.setPhase(l, "working");
     await this.log.append({ type: "CharacterStateChanged", id, state: "working" });
+    if (l.attempt !== attempt) { resolve("(cancelled — no answer)"); return; }
     this.armWatchdog(id);
     this.persist();
     this.onChange();
@@ -2002,18 +2128,23 @@ export class LaneManager {
    *  character never spends its first turns on them. Skipped when nothing is
    *  due (all steps passed earlier; copies are re-done, they are cheap). A
    *  failing step never stops the job: it is reported to the character instead. */
-  private async prepareLane(id: CharacterId, cwd: string): Promise<void> {
+  private async prepareLane(id: CharacterId, cwd: string, current: () => boolean): Promise<void> {
     const l = this.lane(id);
     if (!this.setup || this.adopt?.adoptionFor(id)) { l.setupReport = null; return; }
     const previous = await loadReport(this.projectPath, cwd);
+    if (!current()) return;
     if (!setupDue(this.setup, previous)) { l.setupReport = previous; return; }
     const started = Date.now();
     try {
-      l.setupReport = await runSetup(this.projectPath, cwd, this.setup, (cmd) => {
+      const report = await runSetup(this.projectPath, cwd, this.setup, (cmd) => {
+        if (!current()) throw new Error("Lane preparation cancelled");
         l.activity = setupActivity(cmd); l.beatAt = Date.now(); this.onChange();
       });
+      if (!current()) return;
+      l.setupReport = report;
       log("lane", `${id} lane prepared`, { ms: Date.now() - started, copied: l.setupReport.copied.length, passed: l.setupReport.passed.length, failed: l.setupReport.failed.map((f) => f.cmd) });
     } catch (e) {
+      if (!current()) return;
       // The recipe itself blew up (not a step): the character works as if there were none.
       log("lane", `${id} lane setup crashed`, { error: String(e).slice(0, 200) });
       l.setupReport = previous;
@@ -2063,14 +2194,17 @@ export class LaneManager {
     log("burn", `${id} burned`, { reason });
     l.burned = true; // set before ending so the session loop's catch won't double-burn
     this.endSession(l); // stop the live session — nothing keeps writing after a burn
+    const attempt = l.attempt;
     l.working = false; this.clearWatchdog(l);
     this.setPhase(l, "waiting");
     this.leaveBooth(id); // burned → the phone is free again
-    void this.parkReviewer(id);
+    this.parkAfterAttempt(id);
     l.conversation.push({ from: "them", text: `Uh oh — I burned this one: ${reason}. Nothing broke; your project is untouched. Try again, or scrap it?` });
     l.waitSince = Date.now();
     await this.log.append({ type: "JobBurned", id, reason });
+    if (l.attempt !== attempt) return;
     await this.log.append({ type: "CharacterStateChanged", id, state: "calling" });
+    if (l.attempt !== attempt) return;
     // On its own (sleep mode): the town retries once, then diagnoses, then stops
     // — nobody is rung until that is spent.
     if (this.unattended(l)) { this.nightLog(l, { at: Date.now(), kind: "auto", text: `Hit a snag: ${reason}.` }); this.sleepSoon(); }
@@ -2119,6 +2253,7 @@ export class LaneManager {
    *  Idempotent (a stale-timeout and a helper-done can both call it). */
   private async goIdle(id: CharacterId): Promise<void> {
     const l = this.lane(id);
+    const attempt = l.attempt;
     if (l.idleTimer) { clearTimeout(l.idleTimer); l.idleTimer = null; }
     if (!l.working && !l.awaitingIdle) return; // already idle
     l.awaitingIdle = false;
@@ -2131,6 +2266,7 @@ export class LaneManager {
     this.leaveBooth(id); // the job ended → hang up
     l.idleAt = Date.now(); // remember when we chimed → suppress straggler re-chimes
     await this.log.append({ type: "CharacterStateChanged", id, state: "calling" });
+    if (l.attempt !== attempt || l.working) return;
     this.onCue(id, "ready"); // truly finished — call Maksym
     this.persist();
     this.onChange();
@@ -2146,7 +2282,7 @@ export class LaneManager {
     log("lane", `${id} idle`, summary);
     this.armBreakNote(id); // a long break on a big session → a note before the cache goes cold
     this.onFinished(id, summary);
-    void this.parkReviewer(id); // the reviewer leaves the shared folder on its main line
+    this.parkAfterAttempt(id); // the reviewer leaves the shared folder on its main line
     void this.integrate(id); // land the work in the Project (AD-5)
   }
 
@@ -2155,11 +2291,12 @@ export class LaneManager {
    *  every end puts it back on the adopted branch — a compensation beside the
    *  real guard (new lanes are cut from the remote main line, git.ts), logged,
    *  never forced: a dirty tree is reported, not wiped. No-op for builders. */
-  private async parkReviewer(id: CharacterId): Promise<void> {
+  private async parkReviewer(id: CharacterId, current = () => true): Promise<void> {
     if (!REVIEWER_IDS.has(id)) return;
     const a = this.adopt?.adoptionFor(id);
     if (!a) return;
     const r = await switchBranch(a.worktree, a.branch);
+    if (!current()) return;
     if (r.ok) log("lane", `${id} parked on ${a.branch}`, { changed: r.changed });
     else {
       log("lane", `${id} could not get back on ${a.branch}`, { error: r.out.slice(0, 200) });
@@ -2169,21 +2306,50 @@ export class LaneManager {
     }
   }
 
-  private async runSession(id: CharacterId, pump: Pump, resume: boolean): Promise<void> {
+  private workspaceStep(l: Lane, step: () => Promise<string | null>): Promise<string | null> {
+    const queued = (l.preparing ?? Promise.resolve()).catch(() => {}).then(step);
+    l.preparing = queued;
+    const clear = () => { if (l.preparing === queued) l.preparing = null; };
+    void queued.then(clear, clear);
+    return queued;
+  }
+
+  private parkAfterAttempt(id: CharacterId): void {
+    if (!REVIEWER_IDS.has(id) || !this.adopt?.adoptionFor(id)) return;
     const l = this.lane(id);
+    const attempt = l.attempt;
+    const current = () => l.attempt === attempt && !l.working;
+    void this.workspaceStep(l, async () => {
+      if (current()) await this.parkReviewer(id, current);
+      return null;
+    });
+  }
+
+  private async runSession(id: CharacterId, pump: Pump, resume: boolean, abort: AbortController, phoneCommands: Map<string, () => void>): Promise<void> {
+    const l = this.lane(id);
+    const current = () => l.pump === pump && !abort.signal.aborted;
+    // A replacement waits for a setup already writing to this workspace. Steps
+    // that have not started are skipped as soon as the attempt is invalidated.
+    const preparing = this.workspaceStep(l, async () => {
+      if (!current()) return null;
+      const cwd = await this.worktreeFor(id);
+      if (!current()) return null;
+      await this.prepareLane(id, cwd, current);
+      if (current() && !resume) await this.parkReviewer(id, current);
+      return cwd;
+    });
+    let cwd: string | null;
+    try { cwd = await preparing; }
+    catch (e) { if (current()) await this.burn(id, `couldn't set up my workspace (${(e as Error).message})`); return; }
+    if (!current() || !cwd) return;
+    const workspace = cwd;
     clearStrayApiKey();
 
-    let cwd: string;
-    try { cwd = await this.worktreeFor(id); }
-    catch (e) { await this.burn(id, `couldn't set up my workspace (${(e as Error).message})`); l.pump = null; return; }
-    await this.prepareLane(id, cwd);
-    if (!resume) await this.parkReviewer(id); // a review starts from the main line, whatever the last one left
-
     l.agents.clear();
-    l.abort = new AbortController();
     l.resumedSession = !!(resume && l.sessionId); // first turn will be a cold resume
     l.turnsThisSession = 0; l.lastCallCtx = 0;
-    log("lane", `${id} session start`, { cwd, resume: l.resumedSession, keepWarmMs: KEEPWARM_MS });
+    log("lane", `${id} session start`, { cwd: workspace, resume: l.resumedSession, keepWarmMs: KEEPWARM_MS });
+    const retiredTool = { content: [{ type: "text" as const, text: "This session has ended." }], isError: true };
 
     // Give the Character a real "ask Maksym" tool. When it needs a decision it
     // calls this instead of only asking in text; Maksym gets clickable options +
@@ -2214,6 +2380,7 @@ export class LaneManager {
             story: z.string().describe("REQUIRED. The story so far for someone who did NOT watch you work, 2–5 plain sentences, under 700 characters: what the job is, what you found, what this choice is about and why it matters to him. Everyday words — no code, file names, ticket numbers or jargon, and every project term explained in plain words in the same sentence, every time (he does not know the project). Maksym reads ONLY this and the questions; your chat replies are not in front of him when he answers. Example: 'Anna reviewed the sign-up change and left three notes. One is about which unit we save for a new person — kilometres or miles. Right now we save a unit even when they never picked one, which can show a runner the wrong distances.'"),
           },
           async (args) => {
+            if (!current()) return retiredTool;
             // Normalise the two shapes into one list.
             const list = (args.questions && args.questions.length
               ? args.questions
@@ -2313,6 +2480,7 @@ export class LaneManager {
           "Post ONE plain sentence for Maksym about where you are right now (what just happened → what's next). Call it after every meaningful step or phase change. It is not a question and it never waits.",
           { status: z.string().describe("One plain sentence, no Markdown, not a question — e.g. 'reproduced the refund bug, testing a fix'.") },
           async (args) => {
+            if (!current()) return retiredTool;
             const line = sanitizeStatus(args.status);
             if (!line) {
               return { content: [{ type: "text", text: "Not posted — give one plain sentence about where you are (not a question; questions go through ask_maksym). Carry on." }] };
@@ -2342,6 +2510,7 @@ export class LaneManager {
             })).min(1).max(8),
           },
           async (args) => {
+            if (!current()) return retiredTool;
             const notes = args.notes as NightNote[];
             if (!this.unattended(l) && !l.journal.some((e) => e.kind === "open")) {
               return { content: [{ type: "text", text: "Maksym is here — nothing to note. If you need a decision, ask him with ask_maksym." }] };
@@ -2368,6 +2537,7 @@ export class LaneManager {
             handover: z.string().describe("The hand-over, 200–6000 characters: ticket and branch; what this stage decided and produced (paths, not contents); Maksym's answers; what is still open; anything the next stage must not redo."),
           },
           async (args) => {
+            if (!current()) return retiredTool;
             if (REVIEWER_IDS.has(id)) return { content: [{ type: "text", text: "Reviews are one short job — no hand-over needed. Carry on." }] };
             const v = handoverVerdict(args, { ctx: l.lastCallCtx || l.stats.ctxTokens || 0, helpers: l.agents.size, done: l.handovers, now: Date.now(), model: stageModelKind(l.stage) });
             if (!v.ok) { log("handover", `${id} stage_done not taken`, { stage: args.stage, reply: v.reply.slice(0, 60) }); return { content: [{ type: "text", text: v.reply }] }; }
@@ -2386,6 +2556,7 @@ export class LaneManager {
             handover: z.string().describe("The hand-over, 200–6000 characters: ticket and branch; what is done and produced (paths, not contents); Maksym's answers; what is in progress and still open; anything that must not be redone."),
           },
           async (args) => {
+            if (!current()) return retiredTool;
             const v = memoryVerdict(args, { asked: l.noteAsk, helpers: l.agents.size, stage: l.stage, now: Date.now() });
             if (!v.ok) { log("handover", `${id} clean_memory not taken`, { asked: l.noteAsk, reply: v.reply.slice(0, 60) }); return { content: [{ type: "text", text: v.reply }] }; }
             l.handover = v.handover;
@@ -2399,10 +2570,12 @@ export class LaneManager {
           "Hang up the test phone: call this the moment you no longer need a phone (your install → run → flow → screenshot is finished), so the next character in line can test. Nothing is lost — your next phone command simply takes a phone again (iPhone first, else Android, else the line). Not needed when your job ends; the town hangs up for you then.",
           {},
           async () => {
+            if (!current()) return retiredTool;
             const held = this.board.holding(id);
             if (!held) return { content: [{ type: "text", text: "You were not holding a phone. Carry on." }] };
             const name = this.specFor(held)?.name ?? held;
             this.leaveBooth(id);
+            if (this.board.holding(id)) return { content: [{ type: "text", text: `The ${name} will be handed over once your active commands finish.` }] };
             log("booth", `${id} phone_done`, { phone: held });
             return { content: [{ type: "text", text: `Hung up — the ${name} is free for the others. Carry on.` }] };
           },
@@ -2421,6 +2594,7 @@ export class LaneManager {
             body: z.string().optional().describe("The review text as Maksym would write it (Markdown fine; any characters). Required for comment and request-changes."),
           },
           async (args) => {
+            if (!current()) return retiredTool;
             if (!REVIEWER_IDS.has(id)) return { content: [{ type: "text", text: "Only the reviewer posts reviews from the town. Say what you found in your report instead." }] };
             const built = postReviewArgs(args);
             if (!built.ok) return { content: [{ type: "text", text: `Not posted — ${built.error}.` }] };
@@ -2457,6 +2631,7 @@ export class LaneManager {
             })).length(QUIZ_SIZE).describe("Three different questions with an explanation of each correct answer."),
           },
           async (args) => {
+            if (!current()) return retiredTool;
             if (!this.notebook) return { content: [{ type: "text", text: "This town keeps no notebook. Carry on." }] };
             const key = String(args.key || "").trim().toUpperCase();
             const c = sentenceCheck(key, args.sentence);
@@ -2496,11 +2671,11 @@ export class LaneManager {
       const q = this.queryFn({
         prompt: pump.iter,
         options: {
-          cwd,
+          cwd: workspace,
           model: modelForStage(l.stage),
           effort: EFFORT,
           maxTurns: 179, // check-in cadence, NOT a kill switch — hitting it PAUSES and asks "keep cooking?" (resumes where it left off). ~179 steps between check-ins on a big job; bounds unattended spend without nagging.
-          abortController: l.abort,
+          abortController: abort,
           mcpServers: { bikini: askServer },
           systemPrompt: {
             type: "preset",
@@ -2548,7 +2723,9 @@ export class LaneManager {
               timeout: 3 * (dev?.maxHoldMin ?? DEFAULT_MAX_HOLD_MIN) * 60,
               // Every allowed look-up helper launch leaves with model: sonnet
               // (domain/helperModel.ts) — a setting, not a prompt note.
-              hooks: [async (input: any): Promise<any> => withPinnedHelper(input.tool_name as string, (input.tool_input || {}) as Record<string, unknown>, await (async (): Promise<any> => {
+              hooks: [async (input: any, toolUseId, options): Promise<any> => withPinnedHelper(input.tool_name as string, (input.tool_input || {}) as Record<string, unknown>, await (async (): Promise<any> => {
+                const active = () => current() && !options?.signal.aborted;
+                if (!active()) return DENY_LEFT;
                 const toolName = input.tool_name as string;
                 const ti = (input.tool_input || {}) as Record<string, unknown>;
                 // Never at night — before bypass, before everything: merging,
@@ -2592,7 +2769,12 @@ export class LaneManager {
                   return DENY_PHONE;
                 }
                 const phone = step === "phone";
-                if (!phone && heavyCommand(toolName, ti)) await this.waitForQuiet(id, l);
+                if (phone && toolName === "Bash" && ti.run_in_background === true) {
+                  return denyPhoneCommand("Run phone commands in the foreground so the town can track when they finish.");
+                }
+                if (!phone && heavyCommand(toolName, ti)) await this.waitForQuiet(id, l, active);
+                if (!active()) return DENY_LEFT;
+                let granted: PhoneKey | null = null;
                 if (phone) {
                   // The switchboard: which phone does this command want, and is
                   // it bound to it? iPhone first when free, else Android, else
@@ -2603,22 +2785,24 @@ export class LaneManager {
                   const want: PhoneKey | null = target.want && keys.includes(target.want) ? target.want : (keys.length === 1 ? keys[0] : null);
                   const bound = target.bound && want !== null;
                   const held = this.board.holding(id);
-                  let granted: PhoneKey;
-                  if (held && (!bound || want === held)) {
-                    granted = held; // re-entry: the phone you hold is the one you use
-                  } else {
+                  const reentry = held && (!bound || want === held);
+                  if (!reentry) {
                     l.booth = "queued"; l.activity = "waiting for a phone…";
                     this.clearWatchdog(l);
                     log("booth", `${id} wants a phone`, { want, bound, doors: this.board.view().doors.map((d) => `${d.phone}:${d.holder ?? "-"}`), queue: this.board.view().queue });
                     this.onChange();
-                    // One phone at a time: ask for the phone the command names (bound
-                    // or not) — no other phone is ever free to re-aim it at.
-                    const g = await this.board.claim(id, want);
-                    this.armBoothTicker();
-                    if (g.r === "left") { l.booth = null; l.phone = null; return DENY_LEFT; }
-                    granted = g.phone;
-                    this.armWatchdog(id);
                   }
+                  const claim = this.board.claim(id, reentry ? held : want, options?.signal);
+                  this.armBoothTicker();
+                  const g = await claim;
+                  if (!active()) return DENY_LEFT;
+                  if (!reentry) this.armWatchdog(id);
+                  if (g.r !== "ok") {
+                    l.phone = this.board.holding(id);
+                    l.booth = l.phone ? "holding" : null;
+                    return g.r === "expired" ? DENY_EXPIRED : g.r === "busy" ? DENY_BUSY : DENY_LEFT;
+                  }
+                  granted = g.phone;
                   l.booth = "holding"; l.phone = granted; l.activity = "on the phone…";
                   log("booth", `${id} has the ${granted}`, { held, want, bound });
                   this.onChange();
@@ -2626,7 +2810,13 @@ export class LaneManager {
                   // holder got, for its command — the town boots, never the character.
                   const gotPhone = this.specFor(granted);
                   if (gotPhone) {
-                    const fail = await this.ensurePhone(id, l, granted, gotPhone);
+                    // Pin the phone during the asynchronous wake. Even a
+                    // cancelled wake must finish before another phone is used.
+                    if (!this.board.begin(id, granted)) return DENY_EXPIRED;
+                    let fail: string | null;
+                    try { fail = await this.ensurePhone(id, l, granted, gotPhone, active); }
+                    finally { this.phoneReleased(this.board.touch(id)); }
+                    if (!active()) return DENY_LEFT;
                     if (fail) {
                       l.conversation.push({ from: "them", text: fail, tool: true });
                       this.onChange();
@@ -2647,13 +2837,14 @@ export class LaneManager {
                     const wantedName = want ? this.specFor(want)?.name : null;
                     const reason = (wantedName ? `The ${wantedName} is busy (another character is testing on it). ` : "This town has two phones, so every phone command must name one. ")
                       + `The ${gotSpec.name} is yours now — reserved and awake. Run this command again aimed at ${await this.addressOf(granted)}. Keep using the ${gotSpec.name} for the rest of your testing; call \`phone_done\` when you no longer need a phone.`;
+                    if (!active()) return DENY_LEFT;
                     log("booth", `${id} re-aimed`, { want, granted });
                     return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } };
                   }
                 }
                 const decision = await (async (): Promise<unknown> => {
                   if (step === "allow" || this.getBypass()) return ALLOW; // bypass — never ask (Maksym's pref); a queued phone command included
-                  if (this.isSafe(toolName, ti, cwd)) return ALLOW;
+                  if (this.isSafe(toolName, ti, workspace)) return ALLOW;
                   // Risky → pause and ask (FR-12). Character goes Calling until answered.
                   // (A character keeps the phone while it asks — the grace clock decides.)
                   const question = this.describe(toolName, ti);
@@ -2661,7 +2852,9 @@ export class LaneManager {
                   l.working = false;
                   this.setPhase(l, "waiting");
                   await this.log.append({ type: "PermissionAsked", id });
+                  if (!active()) return DENY_LEFT;
                   await this.log.append({ type: "CharacterStateChanged", id, state: "calling" });
+                  if (!active()) return DENY_LEFT;
                   this.clearWatchdog(l);
                   this.stopSettling(l);
                   // Store the ask BEFORE the cue (the phone reads it from the cue).
@@ -2677,22 +2870,37 @@ export class LaneManager {
                 })();
                 // A phone command that is really going to run: the grace clock
                 // waits for it to finish (PostToolUse below) before counting.
-                if (phone && decision === ALLOW) this.board.begin(id);
+                if (!active()) return DENY_LEFT;
+                if (granted && decision === ALLOW) {
+                  const key = input.tool_use_id ?? toolUseId;
+                  if (!key) return denyPhoneCommand("The town could not track this phone command. Retry it.");
+                  if (phoneCommands.has(key)) return ALLOW;
+                  if (!this.board.begin(id, granted)) return DENY_EXPIRED;
+                  phoneCommands.set(key, () => {
+                    if (!phoneCommands.delete(key)) return;
+                    const clearWarning = !phoneCommands.size && this.unconfirmedPhoneStop === phoneCommands;
+                    if (clearWarning) this.unconfirmedPhoneStop = null;
+                    this.phoneReleased(this.board.touch(id));
+                    if (clearWarning) this.onChange();
+                  });
+                }
                 return decision;
               })())],
             }],
-            // A phone command finished (well or badly): the holder's grace clock
-            // starts. Never release here — the next command may be seconds away.
-            PostToolUse: [{ hooks: [async (input: any): Promise<any> => {
-              const ids = this.phoneIds(); if (ids && phoneMatch(input.tool_name, input.tool_input, ids) === "phone") this.board.touch(id);
+            // Only the matching completion can end a command. Process it even
+            // for a retired session, but ignore every other stale side effect.
+            PostToolUse: [{ hooks: [async (input: any, toolUseId): Promise<any> => {
+              phoneCommands.get(input.tool_use_id ?? toolUseId)?.();
+              if (!current()) return {};
               // A review posted, a push, a PR edited: the town's paper re-reads GitHub.
               if (touchesGitHub(input.tool_name, input.tool_input)) { try { this.fuelOpts.onGitHubWrite?.(id); } catch { /* never let the paper break the lane */ } }
               // The Notebook: a ticket moved → did it reach review? Then a line is owed.
               const say: string[] = [];
               try {
-                const nudge = await this.jiraMoveSeen(id, l, input.tool_name, input.tool_input, input.tool_response);
+                const nudge = await this.jiraMoveSeen(id, l, input.tool_name, input.tool_input, input.tool_response, current);
                 if (nudge) say.push(nudge);
               } catch (e) { log("lane", `${id} notebook: move not read`, { error: String(e) }); }
+              if (!current()) return {};
               // Mid-run brake (domain/handover.ts): the session passed the line
               // between two tool calls → write the hand-over now; the town
               // carries on in a fresh session at the end of this turn.
@@ -2707,19 +2915,22 @@ export class LaneManager {
             // line was written → the FIRST attempt to finish is refused with the
             // ask (same turn, no second bell); the second always goes through.
             Stop: [{ hooks: [async (input: any): Promise<any> => {
+              if (!current()) return {};
               const reason = this.notebook?.stopVerdict(id, !!input.stop_hook_active) ?? null;
               if (!reason) return {};
               log("lane", `${id} finish refused once — notebook line owed`);
               return { decision: "block", reason };
             }] }],
-            PostToolUseFailure: [{ hooks: [async (input: any): Promise<any> => { const ids = this.phoneIds(); if (ids && phoneMatch(input.tool_name, input.tool_input, ids) === "phone") this.board.touch(id); return {}; }] }],
+            PostToolUseFailure: [{ hooks: [async (input: any, toolUseId) => { phoneCommands.get(input.tool_use_id ?? toolUseId)?.(); return {}; }] }],
+            PermissionDenied: [{ hooks: [async (input: any, toolUseId) => { phoneCommands.get(input.tool_use_id ?? toolUseId)?.(); return {}; }] }],
           },
         },
       });
       l.sdkQuery = q;
 
-      for await (const msg of q) {
-        if (l.pump === pump) this.wakeIfResumed(id, msg as any); // his own call after the bell → working again
+      session: for await (const msg of q) {
+        if (!current()) continue; // the retired SDK may still be acknowledging an interrupt
+        this.wakeIfResumed(id, msg as any); // his own call after the bell → working again
         if (l.working) this.armWatchdog(id); // progress → reset the stall timer
         if (l.awaitingIdle) this.bumpIdle(id); // activity → not done yet, keep waiting
         const mtype = (msg as any).type as string;
@@ -2753,6 +2964,7 @@ export class LaneManager {
           this.takeFuelEvent(id, info); // the town-wide reserve light
           if (info.status === "rejected") {
             l.limitSeen = { resetsAt: normalizeResetsAt(info.resetsAt), text: `usage limit (${info.rateLimitType || "session"})` };
+            this.recordAccountLimit(l, l.limitSeen.resetsAt);
           }
         } else if (msg.type === "system" && msg.subtype === "init") {
           l.sessionId = msg.session_id;
@@ -2817,6 +3029,7 @@ export class LaneManager {
               const icon = m.status === "failed" ? "⚠️" : m.status === "stopped" ? "⏹" : "🔔";
               l.conversation.push({ from: "them", text: `${icon} ${summary}` });
               await this.log.append({ type: "CharacterStateChanged", id, state: "calling" });
+              if (!current()) continue session;
               this.onCue(id, "ready");
               this.onFinished(id, summary.slice(0, 90));
               this.persist();
@@ -2858,15 +3071,15 @@ export class LaneManager {
           if (hidden) log("handover", `${id} writing the hand-over the town asked for`, { kind: l.noteAsk });
           for (const block of hidden ? [] : msg.message.content) {
             if (block.type === "text" && block.text.trim()) {
-              noteEvidence(l.pictureEvidence, block.text);
-              const pics = await this.picturesWithFiles(l, block.text);
-              l.conversation.push({ from: "them", text: pics ? dropShownPathLines(block.text, pics.files) || block.text.trim() : block.text.trim(), images: pics?.images });
-              l.activity = "writing a reply…";
-              // "You've hit your session limit · resets 1:40pm" arrives as plain
-              // text before the error result — read the reset clock from it.
+              // The scout's verdict must not wait for local picture discovery.
               const lim = parseLimitText(block.text);
               if (lim) l.limitSeen = { resetsAt: l.limitSeen?.resetsAt || lim.resetsAt, text: lim.text };
               else l.spoke = true;
+              noteEvidence(l.pictureEvidence, block.text);
+              const pics = await this.picturesWithFiles(l, block.text);
+              if (!current()) continue session;
+              l.conversation.push({ from: "them", text: pics ? dropShownPathLines(block.text, pics.files) || block.text.trim() : block.text.trim(), images: pics?.images });
+              l.activity = "writing a reply…";
               log("lane", `${id} said`, block.text.replace(/\s+/g, " ").slice(0, 120));
             } else if (block.type === "tool_use") {
               l.spoke = true;
@@ -2965,23 +3178,30 @@ export class LaneManager {
             console.error(`[bikini] lane ${id} error result: ${sub}`);
             // Claude's usage limit — the CLI reports it as is_error + "success".
             // Not a failure of the job: pause honestly and auto-resume at reset.
-            if (l.limitSeen) { await this.pauseForLimit(id, l.limitSeen); return; }
-            this.endSession(l);
+            if (l.limitSeen) {
+              await this.pauseForLimit(id, l.limitSeen);
+              if (phoneCommands.size) continue;
+              return;
+            }
             // Hitting the step cap is NOT a failure — it's a deliberate check-in
             // so a big job can't run up spend unattended. PAUSE and ask instead of
             // burning; "Keep cooking" (retry) resumes exactly where it left off
             // (context preserved, never replays), with a fresh step budget. This
             // is the whole point of the cap: bound unattended runs, lose nothing.
             if (sub === "error_max_turns") {
+              this.endSession(l);
+              const attempt = l.attempt;
               l.paused = true; l.working = false; this.clearWatchdog(l); this.setPhase(l, "waiting");
               l.waitSince = Date.now();
               this.leaveBooth(id); // a check-in pause hands the phone over
               l.conversation.push({ from: "them", text: "That's a big job — I've taken a lot of steps, so I paused to check in before spending more (so I don't run up your bill while you're away). Nothing's lost. Want me to keep cooking? I'll pick up right where I left off." });
               await this.log.append({ type: "CharacterStateChanged", id, state: "calling" });
+              if (l.attempt !== attempt) continue;
               // On its own (sleep mode): the answer is yes — nobody is rung.
               if (this.unattended(l)) this.sleepSoon(); else this.onCue(id, "ready"); // needs a decision — call Maksym
               this.persist();
               this.onChange();
+              if (phoneCommands.size) continue;
               return;
             }
             // The SDK ends an autocompact-thrash turn with is_error + subtype
@@ -2992,11 +3212,13 @@ export class LaneManager {
               ? "context too full"
               : (sub || "unknown");
             await this.burn(id, reasonFromError(reasonHint));
+            if (phoneCommands.size) continue;
             return;
           }
           l.limitSeen = null; // a limit mention that did NOT end the turn (e.g. a helper's) is not ours
           if (!l.diagnosing) l.recovery = 0; // a turn that ended well: the next failure gets its own retry
           await this.flushPictures(l);
+          if (!current()) continue;
           this.maybeNudge(id, ctx);
           this.persist(); // save progress (survives restart)
           // The stage ended with a hand-over and nothing else is queued or
@@ -3071,7 +3293,11 @@ export class LaneManager {
       // The booth backstop: whatever THIS session held or waited for is dropped.
       // (Only when this loop is still the lane's current one — a superseded loop
       // was already taken off the booth by send() before its successor existed.)
-      if (l.pump === pump) { l.pump = null; l.sdkQuery = null; l.working = false; this.leaveBooth(id); }
+      if (l.pump === pump) {
+        l.pump = null; l.sdkQuery = null; l.abort = null; l.working = false;
+        this.leaveBooth(id);
+        this.warnUnconfirmedPhoneStop(phoneCommands);
+      }
     }
   }
 }

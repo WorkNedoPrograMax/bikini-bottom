@@ -362,12 +362,12 @@ export function phoneTarget(toolName: string, toolInput: Record<string, unknown>
 }
 
 /** What the switchboard answers a claim with. */
-export type Granted = { r: "ok"; phone: PhoneKey } | { r: "left" };
+export type Granted = { r: "ok"; phone: PhoneKey } | { r: "left" } | { r: "expired" } | { r: "busy" };
 export type BoardRelease = { id: string; phone: PhoneKey; reason: "grace" | "maxHold" | "hangUp" | "switch" };
 export interface DoorView { phone: PhoneKey; holder: string | null; since: number }
 export interface BoardView { doors: DoorView[]; queue: string[] }
 
-interface Door { holder: string | null; since: number; touchedAt: number; busy: number }
+interface Door { holder: string | null; since: number; touchedAt: number; busy: number; releaseWhenIdle: BoardRelease["reason"] | null }
 interface Waiting { id: string; want: PhoneKey | null; resolve: (g: Granted) => void }
 
 /** The switchboard: one door per phone, ONE line. A character holds at most one
@@ -379,19 +379,18 @@ interface Waiting { id: string; want: PhoneKey | null; resolve: (g: Granted) => 
  *  phone in preference order (or the one wanted); else a place in the line,
  *  served first-come-first-served by whichever fitting door frees first. The
  *  holder keeps a phone while a phone command runs and for `graceSec` after
- *  its last one (only while someone who could use it waits); after `maxHoldMin`
- *  it is let go regardless. Never persisted: a relaunch starts empty. */
+ *  its last one (only while someone who could use it waits). At the cap, deny
+ *  new commands and give the phone back as soon as active work finishes. */
 export class Switchboard {
   private doors = new Map<PhoneKey, Door>();
   private line: Waiting[] = [];
   private readonly graceMs: number;
   private readonly maxHoldMs: number;
-  private released: BoardRelease[] = []; // what the last operation let go (for the caller's log)
   private readonly single: boolean;
   private readonly prefer: () => PhoneKey | null;
 
   constructor(public readonly phones: readonly PhoneKey[], opts: { graceSec?: number; maxHoldMin?: number; oneAtATime?: boolean; prefer?: () => PhoneKey | null } = {}, private now: () => number = Date.now) {
-    for (const k of phones) this.doors.set(k, { holder: null, since: 0, touchedAt: 0, busy: 0 });
+    for (const k of phones) this.doors.set(k, { holder: null, since: 0, touchedAt: 0, busy: 0, releaseWhenIdle: null });
     this.graceMs = (opts.graceSec ?? DEFAULT_GRACE_SEC) * 1000;
     this.maxHoldMs = (opts.maxHoldMin ?? DEFAULT_MAX_HOLD_MIN) * 60_000;
     this.single = opts.oneAtATime ?? true;
@@ -425,14 +424,31 @@ export class Switchboard {
    *  character's already or free; otherwise when its turn comes ("left" if its
    *  job ended while it waited). Taking a different phone than the one held
    *  (a bound request) hands the held one back. */
-  claim(id: string, want: PhoneKey | null): Promise<Granted> {
+  claim(id: string, want: PhoneKey | null, signal?: AbortSignal): Promise<Granted> {
+    if (signal?.aborted) return Promise.resolve({ r: "left" });
     const held = this.holding(id);
-    if (held && (want === null || want === held)) return Promise.resolve({ r: "ok", phone: held });
+    if (held) {
+      const door = this.doors.get(held)!;
+      if (door.releaseWhenIdle || this.now() - door.since >= this.maxHoldMs) return Promise.resolve({ r: "expired" });
+      if (want === null || want === held) return Promise.resolve({ r: "ok", phone: held });
+      if (door.busy) return Promise.resolve({ r: "busy" });
+    }
     const candidates = want ? [want] : this.order();
     for (const k of candidates) {
       if (this.open(k, id)) { this.take(k, id); return Promise.resolve({ r: "ok", phone: k }); }
     }
-    return new Promise((resolve) => this.line.push({ id, want, resolve }));
+    return new Promise((resolve) => {
+      const waiter: Waiting = { id, want, resolve: (grant) => {
+        signal?.removeEventListener("abort", abandon);
+        resolve(grant);
+      } };
+      const abandon = () => {
+        this.line = this.line.filter((w) => w !== waiter);
+        waiter.resolve({ r: "left" });
+      };
+      this.line.push(waiter);
+      signal?.addEventListener("abort", abandon, { once: true });
+    });
   }
 
   /** Who is running a phone command right now (not merely holding a phone), or null. */
@@ -442,17 +458,38 @@ export class Switchboard {
   }
 
   /** A phone command of the holder is starting (the grace clock waits for it). */
-  begin(id: string): void { const k = this.holding(id); if (k) { const d = this.doors.get(k)!; d.busy++; d.touchedAt = this.now(); } }
+  begin(id: string, phone = this.holding(id)): boolean {
+    if (!phone) return false;
+    const door = this.doors.get(phone);
+    const now = this.now();
+    if (!door || door.holder !== id || door.releaseWhenIdle || now - door.since >= this.maxHoldMs) return false;
+    door.busy++;
+    door.touchedAt = now;
+    return true;
+  }
 
   /** A phone command of the holder finished: the grace clock starts. */
-  touch(id: string): void { const k = this.holding(id); if (k) { const d = this.doors.get(k)!; if (d.busy > 0) d.busy--; d.touchedAt = this.now(); } }
+  touch(id: string): BoardRelease[] {
+    const phone = this.holding(id);
+    if (!phone) return [];
+    const door = this.doors.get(phone)!;
+    if (!door.busy) return [];
+    door.busy--;
+    door.touchedAt = this.now();
+    const reason = door.touchedAt - door.since >= this.maxHoldMs ? "maxHold" : door.releaseWhenIdle;
+    if (door.busy) return [];
+    if (reason) return this.release(id, reason);
+    if (!this.single) for (const k of this.phones) if (this.open(k, id)) this.fill(k);
+    return [];
+  }
 
   /** Hang up (every phone this character holds). A non-holder is a no-op. */
   release(id: string, reason: BoardRelease["reason"] = "hangUp"): BoardRelease[] {
     const out: BoardRelease[] = [];
     for (const [k, d] of this.doors) {
       if (d.holder !== id) continue;
-      d.holder = null; d.since = 0; d.touchedAt = 0; d.busy = 0;
+      if (d.busy) { d.releaseWhenIdle = reason; continue; }
+      d.holder = null; d.since = 0; d.touchedAt = 0; d.releaseWhenIdle = null;
       out.push({ id, phone: k, reason });
       this.fill(k);
     }
@@ -469,7 +506,7 @@ export class Switchboard {
 
   /** The ticker's job: let a holder go when (a) someone who could use that
    *  phone waits, no phone command runs and the last touch is older than the
-   *  grace, or (b) the hold is older than the cap. */
+   *  grace, or (b) the hold is older than the cap and active work has ended. */
   settle(now: number = this.now()): BoardRelease[] {
     const out: BoardRelease[] = [];
     for (const [k, d] of this.doors) {
@@ -494,9 +531,9 @@ export class Switchboard {
   private take(k: PhoneKey, id: string): void {
     const prev = this.holding(id);
     const d = this.doors.get(k)!;
-    d.holder = id; d.since = this.now(); d.touchedAt = d.since; d.busy = 0;
+    d.holder = id; d.since = this.now(); d.touchedAt = d.since; d.busy = 0; d.releaseWhenIdle = null;
     // One phone per character: a bound switch hands the other one back.
-    if (prev && prev !== k) { const pd = this.doors.get(prev)!; pd.holder = null; pd.since = 0; pd.touchedAt = 0; pd.busy = 0; this.fill(prev); }
+    if (prev && prev !== k) { const pd = this.doors.get(prev)!; pd.holder = null; pd.since = 0; pd.touchedAt = 0; pd.releaseWhenIdle = null; this.fill(prev); }
   }
 
   /** A door just freed: serve the first in line who can use it, and every other
@@ -515,7 +552,11 @@ export class Switchboard {
       for (const w of mine) w.resolve({ r: "ok", phone });
       return;
     }
-    const i = this.line.findIndex((w) => w.want === null || w.want === k);
+    const i = this.line.findIndex((w) => {
+      const held = this.holding(w.id);
+      const door = held ? this.doors.get(held) : undefined;
+      return (w.want === null || w.want === k) && (!door || (!door.busy && !door.releaseWhenIdle));
+    });
     if (i < 0) return;
     const first = this.line[i];
     this.take(k, first.id);

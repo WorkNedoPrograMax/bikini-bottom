@@ -574,14 +574,15 @@ html, body {
   box-shadow: 0 4px 0 #6d3f19;
 }
 .topbtn:hover { filter: brightness(1.06); }
-#muteBtn { left: 14px; }
-#calmBtn { left: 66px; font-size: 12px; opacity: .8; }
+.topleft { position: absolute; top: 14px; left: 14px; z-index: 8; display: flex; gap: 10px; align-items: flex-start; }
+.topleft .topbtn { position: static; }
+#calmBtn { font-size: 12px; opacity: .8; }
 #calmBtn.on { opacity: 1; background: #5f9c8f; border-color: #2f5f55; box-shadow: 0 4px 0 #264c44; }
 /* "Wake everyone": shown only while someone waits for a go. No animation — it must not cost a frame. */
-#wakeBtn { left: 160px; font-size: 13px; background: #d9a72b; border-color: #8a6410; box-shadow: 0 4px 0 #6b4d0c; white-space: nowrap; }
+#wakeBtn { font-size: 13px; background: #d9a72b; border-color: #8a6410; box-shadow: 0 4px 0 #6b4d0c; white-space: nowrap; }
 #wakeBtn.trying { opacity: .75; cursor: default; }
 /* The moon (sleep mode): dim when off, night-blue when on, amber when pages wait. No animation. */
-#sleepBtn { left: 150px; font-size: 13px; opacity: .8; white-space: nowrap; }
+#sleepBtn { font-size: 13px; opacity: .8; white-space: nowrap; }
 #sleepBtn.on { opacity: 1; background: #2f3f7a; border-color: #141c44; box-shadow: 0 4px 0 #0e1433; color: #fdf3c4; }
 #sleepBtn.pages { opacity: 1; background: #d9a72b; border-color: #8a6410; box-shadow: 0 4px 0 #6b4d0c; }
 /* asleep: the street goes a little darker — a still tint, nothing moves */
@@ -652,6 +653,8 @@ html, body {
 .town-menu .tm-forget:hover { opacity: 1; color: #ffcf5a; }
 .town-menu .tm-name { flex: 1; min-width: 0; font-size: 17px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .town-menu .tm-word { flex: none; font-size: 12px; color: #7a5c26; white-space: nowrap; }
+.town-menu button.retry { opacity: 1; cursor: pointer; }
+.town-menu .retry .tm-word { flex: 0 1 60%; color: #8c1e12; white-space: normal; overflow-wrap: anywhere; }
 .town-menu .tm-word.needs { color: #8c1e12; font-weight: 700; }
 .town-menu .tm-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--coral); box-shadow: 0 0 6px rgba(255,90,60,.8); }
 .town-menu .tm-sep { border-top: 2px dotted #b28a45; margin: 6px 8px; }
@@ -890,6 +893,7 @@ html, body {
   font-family: "Marker Felt", "Chalkboard SE", var(--disp); transform: rotate(-1.2deg); transform-origin: left;
 }
 .notepaper .sub { font-family: var(--body); font-size: 12px; line-height: 16px; color: #7a5c26; margin: 0 0 16px; }
+.notepaper .sub.err { color: #8c1e12; font-weight: 700; overflow-wrap: anywhere; }
 .notepaper .day { margin: 14px 0 0; font-size: 17px; line-height: 34px; color: #6b4a1c; text-decoration: underline wavy rgba(107,74,28,.45); text-underline-offset: 7px; }
 .notepaper .entry { display: grid; grid-template-columns: 26px 30px 1fr; column-gap: 10px; align-items: start; }
 .notepaper .tick {
@@ -897,7 +901,8 @@ html, body {
   border: 2px solid #2b3a63; border-radius: 5px; background: rgba(255,255,255,.45);
   color: #2f8a3d; font: 700 18px/18px var(--body);
 }
-.notepaper .tick:hover { background: #fff; transform: rotate(-4deg); }
+.notepaper .tick:hover:not(:disabled) { background: #fff; transform: rotate(-4deg); }
+.notepaper .tick:disabled { cursor: default; opacity: .6; }
 .notepaper .entry img, .notepaper .face-blank { height: 28px; width: auto; margin-top: 3px; filter: drop-shadow(0 1px 1px rgba(0,0,0,.3)); }
 .notepaper .text { margin: 0; overflow-wrap: anywhere; }
 .notepaper .key { font-weight: 700; color: #1b4f9c; text-decoration: none; border-bottom: 2px dotted rgba(27,79,156,.5); cursor: pointer; }
@@ -937,6 +942,7 @@ html, body {
 .st-pic img { max-height: 66vh; max-width: 100%; border-radius: 12px; box-shadow: 0 3px 14px rgba(0,0,0,0.22); cursor: zoom-in; background: #fff; }
 .st-pic.design img { outline: 3px dashed #c58af9; outline-offset: 3px; }
 .st-pic figcaption { font-size: 13px; color: #5b6b74; margin-top: 6px; }
+.st-pic-status { color: #5b6b74; font-size: 14px; }
 .st-nopic { background: #ffe1dc; color: #a02a14; border-radius: 10px; padding: 8px 12px; margin: 4px 0 12px; font-size: 15px; }
 .st-ba { display: grid; grid-template-columns: 1fr; gap: 10px; }
 .st-col { border-radius: 12px; padding: 12px 14px; }

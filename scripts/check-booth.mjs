@@ -265,11 +265,16 @@ let rels = sb.settle(T); await tick();
 ok(rels.length === 1 && rels[0].id === "krabs" && rels[0].phone === "ios" && rels[0].reason === "grace", "601 s: the quiet iPhone holder is let go by grace (pat was waiting) — doors are checked iPhone first");
 ok(got.pat === "ios", "…and pat, first in line with no preference, gets the iPhone (preference order), not the Android phone");
 ok(sb.holding("squid") === "android", "squid, quiet on the Android phone, KEEPS it: nobody who could use it is waiting any more (grace needs a waiter)");
-sb.begin("pat"); T += 2_000_000;
-want("bob", null); await tick();
+ok(sb.begin("pat") && sb.begin("pat"), "parallel commands are tracked on the same phone");
+T += 2_000_000;
+ok(!sb.begin("pat") && (await sb.claim("pat", "ios")).r === "expired", "the deadline blocks new commands even before the ticker");
+want("bob", "ios"); await tick();
 rels = sb.settle(T); await tick();
-ok(rels.length === 2 && rels.every((r) => r.reason === "maxHold") && rels.some((r) => r.id === "pat") && rels.some((r) => r.id === "squid"), "33 min in: a phone command still running does not stop the 30-min cap — both long holders are let go (reason maxHold)");
-ok(sb.holding("pat") === null && got.bob === "ios", "…the cap handed the iPhone to bob (first in line, iPhone first)");
+ok(rels.length === 1 && rels[0].id === "squid" && rels[0].reason === "maxHold", "33 min in: only the inactive holder is released");
+ok(sb.holding("pat") === "ios" && got.bob === "pending", "the expired holder keeps the iPhone until active commands finish");
+ok(sb.touch("pat").length === 0 && sb.holding("pat") === "ios", "the first completion does not release another active command");
+rels = sb.touch("pat"); await tick();
+ok(rels[0]?.reason === "maxHold" && got.bob === "ios", "the last completion immediately hands the iPhone to the first waiter");
 // Abandon while queued.
 want("squid", null); await tick(); // Android is free → takes it
 want("krabs", "ios"); await tick();
@@ -325,6 +330,25 @@ await tick();
 ok(dr === "pending", "no options → one phone at a time is the default");
 def.release("a"); await tick();
 ok(dr === "ios", "…and b gets a phone when a hangs up");
+const exclusive = new Switchboard(["ios", "android"], {}, nowB);
+await exclusive.claim("a", "ios");
+ok(exclusive.begin("a"), "a has an active iPhone command");
+ok((await exclusive.claim("a", "android")).r === "busy", "even the holder cannot switch while a command is active");
+const next = exclusive.claim("b", "android");
+const last = exclusive.claim("c", "ios");
+T += 30 * 60_000;
+ok(exclusive.settle().length === 0 && exclusive.release("a").length === 0, "expiry and hangup both wait for completion");
+ok((await exclusive.claim("a", "android")).r === "expired" && exclusive.holding("b") === null, "fresh and cross-phone work are blocked while the expired command runs");
+ok(exclusive.touch("a")[0]?.reason === "maxHold" && (await next).phone === "android", "after completion, the earliest waiter receives its requested phone");
+ok(exclusive.holding("c") === null, "the later waiter stays queued while Android is held");
+exclusive.release("b");
+ok((await last).phone === "ios", "the later waiter goes next");
+const stopped = new AbortController();
+const cancelled = exclusive.claim("a", "android", stopped.signal);
+const afterCancelled = exclusive.claim("b", "android");
+stopped.abort();
+exclusive.release("c");
+ok((await cancelled).r === "left" && (await afterCancelled).phone === "android", "a timed-out hook leaves the queue without taking the next phone");
 
 console.log("Bedtime — a phone nobody holds for 10 min goes back to sleep (Maksym, 2026-10-21):");
 let N = 5_000_000;
@@ -372,7 +396,9 @@ ok(QUIET_MAX_MIN === 15, "the wait is capped at 15 min, then the command runs an
   sb.touch("bob");
   ok(sb.testing() === null, "the phone command finished → quiet is over");
   sb.begin("bob"); sb.release("bob");
-  ok(sb.testing() === null, "hanging up mid-command clears it (a stuck count never outlives the hold)");
+  ok(sb.testing() === "bob", "hanging up keeps the active command visible to other lanes");
+  sb.touch("bob");
+  ok(sb.testing() === null && sb.holding("bob") === null, "the last completion clears the pending hangup");
 }
 
 console.log(fails ? `\n${fails} CHECK(S) FAILED` : "\nall checks passed");

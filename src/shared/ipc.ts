@@ -343,8 +343,10 @@ export interface TownTab {
   cooking: number;
   /** Characters calling you there with an unseen dot. */
   needsYou: number;
-  /** The folder is gone — shown greyed, not switchable. */
+  /** Town unavailable at the last open attempt. */
   missing?: boolean;
+  /** An existing town could not be read. It can be retried and cannot be forgotten. */
+  openError?: string;
   /** Who is cooking (for "SpongeBob cooking" when it is one person). */
   cookingNames?: string[];
   /** Pieces of mail that need you there (the Mailbox). */
@@ -527,6 +529,7 @@ export interface NotebookLine {
 
 /** The Notebook prop and its paper: null only when no town is open. */
 export interface NotebookView {
+  error?: string | null;
   /** Newest first. */
   lines: NotebookLine[];
   /** Lines not yet copied — the number on the prop. */
@@ -615,8 +618,8 @@ export interface ShowTellView {
   before: string;
   after: string;
   where: string;
-  pictures: { src: string; caption: string }[];
-  design: string | null;
+  pictures: { caption: string }[];
+  design: boolean;
   noPictureBecause: string | null;
   goal: string;
   work: string;
@@ -626,6 +629,11 @@ export interface ShowTellView {
   more: number;
   /** The Jira site, to open the key ("" when none). */
   site: string;
+}
+
+export interface LessonPictures {
+  pictures: { src: string; caption: string }[];
+  design: string | null;
 }
 
 export type LessonAction =
@@ -733,6 +741,7 @@ export const CHANNELS = {
   toast: "town:toast",
   lessonAction: "town:lessonAction",
   lessonTutor: "town:lessonTutor",
+  lessonPictures: "town:lessonPictures",
   // Real-terminal (node-pty) channels for terminal-mode characters (e.g. squid).
   termOpen: "term:open",     // renderer → main: {id, cols, rows}
   termInput: "term:input",   // renderer → main: {id, data}

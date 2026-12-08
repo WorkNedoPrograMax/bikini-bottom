@@ -3,9 +3,10 @@
 // chosen Project before one exists). The per-Project event log lives in
 // <project>/.bikini (AD-9); this store is separate and small.
 
-import { promises as fs } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { FirstRunStep, CharacterId } from "../../shared/ipc";
+import { writeAtomicTextSync } from "../domain/atomicFile";
 
 export interface AppConfigData {
   /** The town on screen (the Ferry): one of `towns`. Was "the single project". */
@@ -74,40 +75,68 @@ export function migrateTowns(data: { projectPath: string | null; towns?: unknown
   return towns;
 }
 
+function readConfig(file: string): Record<string, unknown> {
+  let raw: Buffer;
+  try {
+    raw = readFileSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw error;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw));
+  } catch {
+    throw new SyntaxError(`Invalid JSON in app config: ${file}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new SyntaxError(`Expected a JSON object in app config: ${file}`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
 export class AppConfig {
   private readonly file: string;
+  private tail: Promise<void> = Promise.resolve();
+  loadProblem: string | null = null;
   data: AppConfigData = { ...DEFAULTS };
 
   constructor(userDataDir: string) {
     this.file = path.join(userDataDir, "bikini-config.json");
   }
 
-  async load(): Promise<void> {
-    try {
-      const raw = await fs.readFile(this.file, "utf8");
-      this.data = { ...DEFAULTS, ...JSON.parse(raw) };
-    } catch {
-      this.data = { ...DEFAULTS };
-    }
-    this.data.towns = migrateTowns(this.data);
+  load(): Promise<void> {
+    return this.enqueue(() => {
+      try {
+        this.data = { ...DEFAULTS, ...readConfig(this.file) };
+        this.loadProblem = null;
+      } catch (error) {
+        // Keep boot usable. save() must successfully reread the file before writing.
+        this.data = { ...DEFAULTS };
+        this.loadProblem = String(error);
+      }
+      this.data.towns = migrateTowns(this.data);
+    });
   }
 
-  /** Every key this process itself changed since it started. */
-  private dirty: Partial<AppConfigData> = {};
+  /** Apply each patch to the latest on-disk config, including keys from newer builds. */
+  save(patch: Partial<AppConfigData> | ((current: AppConfigData) => Partial<AppConfigData>)): Promise<void> {
+    const changes = typeof patch === "function" ? patch : { ...patch };
+    return this.enqueue(() => {
+      const current = { ...DEFAULTS, ...readConfig(this.file) };
+      current.towns = migrateTowns(current);
+      const next = { ...current, ...(typeof changes === "function" ? changes(current) : changes) };
+      next.towns = migrateTowns(next);
+      writeAtomicTextSync(this.file, JSON.stringify(next, null, 2));
+      this.data = next;
+      this.loadProblem = null;
+    });
+  }
 
-  /** The file on disk is the truth for every key this process never touched:
-   *  a save re-reads it and lays only this process's own changes on top. So a
-   *  key written by hand or by a newer build while an older build still runs
-   *  survives that older build's next save. (2026-11-06: the Jira token,
-   *  pasted while the 2026-11-05 build was up, was wiped by its next save —
-   *  it rewrote the file from the copy it had loaded the day before.) */
-  async save(patch: Partial<AppConfigData>): Promise<void> {
-    this.dirty = { ...this.dirty, ...patch };
-    let onDisk: Record<string, unknown> = {};
-    try { onDisk = JSON.parse(await fs.readFile(this.file, "utf8")); } catch { /* first save, or unreadable — this process's copy wins */ }
-    this.data = { ...DEFAULTS, ...onDisk, ...this.dirty } as AppConfigData;
-    this.data.towns = migrateTowns(this.data);
-    await fs.mkdir(path.dirname(this.file), { recursive: true });
-    await fs.writeFile(this.file, JSON.stringify(this.data, null, 2), "utf8");
+  private enqueue(operation: () => void): Promise<void> {
+    const run = this.tail.then(operation);
+    this.tail = run.catch(() => undefined);
+    return run;
   }
 }

@@ -10,9 +10,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 
 const HOME = os.homedir();
-const BIKINI_LOG = path.join(HOME, "Library", "Application Support", "bikini-bottom", "bikini.log");
+const LOG_DIR = path.join(HOME, "Library", "Application Support", "bikini-bottom");
+const BIKINI_LOGS = ["bikini.log", "bikini-current.log.3", "bikini-current.log.2", "bikini-current.log.1", "bikini-current.log"]
+  .map((file) => path.join(LOG_DIR, file)).filter((file) => fs.existsSync(file));
 const PROJECTS = path.join(HOME, ".claude", "projects");
 
 // Where each character works (its lane worktree). Terminal chars are read from
@@ -39,19 +42,19 @@ const k = (n) => (n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n));
 
 // --- SDK lanes: parse [usage] lines from bikini.log ------------------------
 const sdk = {};
-if (fs.existsSync(BIKINI_LOG)) {
-  const re = /\[usage\] (\w+) turn (\{.*\})\s*$/;
-  for (const line of fs.readFileSync(BIKINI_LOG, "utf8").split("\n")) {
-    const m = line.match(re);
+if (!BIKINI_LOGS.length) console.error(`(no Bikini diagnostic logs in ${LOG_DIR})`);
+const turnLine = /\[usage\] (\w+) turn (\{.*\})\s*$/;
+for (const file of BIKINI_LOGS) {
+  const lines = createInterface({ input: fs.createReadStream(file), crlfDelay: Infinity });
+  for await (const line of lines) {
+    const m = line.match(turnLine);
     if (!m) continue;
     const id = m[1];
     if (TERMINAL.has(id)) continue; // squid's terminal era is read from the transcript
     let j; try { j = JSON.parse(m[2]); } catch { continue; }
     (sdk[id] ||= blank());
-    add(sdk[id], { input: j.input, cacheRead: j.cacheRead, cacheWrite: j.cacheWrite, out: j.out, coldResume: j.coldResume });
+    add(sdk[id], { input: j.input, cacheRead: j.cacheRead, cacheWrite: j.cacheWrite, coldResume: j.coldResume });
   }
-} else {
-  console.error(`(no bikini.log at ${BIKINI_LOG})`);
 }
 
 // --- Terminal lanes: sum usage from the claude transcript ------------------

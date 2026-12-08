@@ -3,7 +3,7 @@
 // no fs, no direct SDK/git access ever reaches the view.
 
 import { contextBridge, ipcRenderer, clipboard } from "electron";
-import { CHANNELS, type Intent, type TownSnapshot, type SoundCue, type Toast, type CharacterId, type LessonAction, type TutorRequest, type TutorReply } from "../shared/ipc";
+import { CHANNELS, type Intent, type TownSnapshot, type SoundCue, type Toast, type CharacterId, type LessonAction, type TutorRequest, type TutorReply, type LessonPictures } from "../shared/ipc";
 
 contextBridge.exposeInMainWorld("town", {
   send(intent: Intent) {
@@ -14,6 +14,9 @@ contextBridge.exposeInMainWorld("town", {
   },
   lessonTutor(request: TutorRequest): Promise<TutorReply> {
     return ipcRenderer.invoke(CHANNELS.lessonTutor, request);
+  },
+  lessonPictures(id: string): Promise<LessonPictures | null> {
+    return ipcRenderer.invoke(CHANNELS.lessonPictures, id);
   },
   // Copy text to the clipboard (Electron's clipboard, reliable under file://).
   copy(text: string) {

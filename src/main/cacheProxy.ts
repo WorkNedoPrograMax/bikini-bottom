@@ -73,7 +73,9 @@ export function startCacheProxy(): Promise<string> {
     const server = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on("data", (c) => chunks.push(c as Buffer));
+      req.on("error", () => res.destroy());
       req.on("end", () => {
+        if (res.destroyed) return;
         let body = Buffer.concat(chunks);
         const url = req.url || "";
         const isMessages = req.method === "POST" && url.startsWith("/v1/messages") && !url.includes("count_tokens");
@@ -88,10 +90,19 @@ export function startCacheProxy(): Promise<string> {
         headers.host = upstream.host;
         if (body.length) headers["content-length"] = String(body.length); else delete headers["content-length"];
         const up = agent.request({ host: upstream.hostname, port: upPort, method: req.method, path: url, headers }, (upRes) => {
+          if (res.destroyed) { upRes.destroy(); return; }
+          upRes.on("error", () => res.destroy());
           res.writeHead(upRes.statusCode || 502, upRes.headers);
           upRes.pipe(res);
         });
-        up.on("error", (e) => { log("proxy", "upstream error", { error: String(e) }); if (!res.headersSent) res.writeHead(502); res.end(); });
+        res.once("close", () => { if (!res.writableFinished) up.destroy(); });
+        up.on("error", (e) => {
+          if (res.destroyed) return;
+          log("proxy", "upstream error", { error: String(e) });
+          if (res.headersSent) { res.destroy(); return; }
+          res.writeHead(502);
+          res.end();
+        });
         if (body.length) up.write(body);
         up.end();
       });

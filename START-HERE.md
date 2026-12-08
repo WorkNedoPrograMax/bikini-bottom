@@ -1,15 +1,24 @@
-# START HERE — kickoff prompt
+# Start here
 
-Open a fresh Claude Code session **in this folder** and paste the prompt below as your first message.
+Bikini Bottom is a private Electron app for managing work across local project folders. You add a project as a town, hand work to a character, and review what they did. A finished ticket can open a short walkthrough, quiz and tutor chat.
 
----
+## Run the town
 
-You're helping me build a personal app called **Bikini Bottom**. Before anything else, **read `CONTEXT.md` in this folder** — it has the whole picture: what we're building, the cast of characters, the requirements, the look, and the plan. Treat CONTEXT.md as the source of truth for this project; nothing from any other project applies.
+From this checkout, use Node.js 22.12 or later. Run `npm ci` to install the locked dependencies and build the native terminal module for Electron. Then run `npm start` to compile and open the town. `npm run launch` opens an already compiled checkout.
 
-About me: **I'm not technical.** Talk to me in **plain language — product-first, no jargon, no code or file names in chat.** **Show me things I can see and click** rather than describing them (I react best to a live mockup). Be **honest** about what's possible.
+The first time the app opens, follow the welcome screen to choose a project folder and check your Claude login. Later launches reopen your saved towns. Closing the window hides it while characters keep working. To load an updated build, quit the running app from its menu before running `npm start` again.
 
-Where we are: we've already designed a **clickable mockup** — open `mockup/bikini-town.html` in a browser to see it. We are in the **DESIGN phase**: keep refining that mockup with me until I love the look and feel. **Do not start real development or bring in BMAD until I say the design is locked.**
+Each project stores its town profile and history under `.bikini/`. The app stores its town list and settings separately in Electron's user data folder.
 
-Rules for the art and sound: **every picture, gif and sound in the app is something I provide.** You never fetch or generate the show's artwork — you wire in the files I give you, and this stays a **private, personal tool**.
+The current diagnostic file in that folder is `bikini-current.log`. The app keeps up to three rotated segments (`.1` through `.3`), caps each file at 16 MiB and expires segments after one week. The legacy `bikini.log` remains separate. Set `BIKINI_LOG_STDOUT=1` when launching to also mirror diagnostics to the terminal.
 
-To start: open the mockup, tell me in one or two plain sentences that you understand the vision from CONTEXT.md, and ask me what I'd like to change next.
+## Build and verify
+
+- `npm run build` compiles the app.
+- `npm test` compiles once, then runs every `scripts/check-*.mjs` check discovered in that directory. The lane setup check uses `/bin/zsh`.
+- `npm run smoke` runs the lesson check in a real Electron window using a temporary project and profile and a fake model. Run the Electron check in a graphical session, or use `xvfb-run -a npm test` on headless Linux with Xvfb installed.
+- `npm pack` builds and makes a local archive of the runnable app files. The archive needs the compatible Electron runtime and runtime dependencies, including `node-pty` rebuilt for Electron. Run `npm run launch` from the unpacked package with that toolchain available.
+
+## Work on the app
+
+Start with the current code in `src/main/`, `src/shared/` and `src/renderer/`. `CONTEXT.md` and `mockup/bikini-town.html` document the original design. Use the supplied art and audio under `assets/` and `sounds/`. Keep the app private.

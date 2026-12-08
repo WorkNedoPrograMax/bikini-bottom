@@ -19,7 +19,7 @@ import { ghLogin, repoOf, fetchPulls, viewPull, mergePull as ghMergePull, reques
 import { JiraClient } from "./adapters/jira";
 import { jiraLines, jiraForYou, newJiraPings, plateCounts, projectFromLifecycle, ticketKeyOf, moveAfterMerge, sweepBrief, markJiraOnIt, canHandJira, townForTicket, jiraBrief, type JiraRawIssue, type JiraRawComment } from "./domain/jira";
 import { LaneManager, pictureThumb, type AdoptionSupport, type NotebookSupport } from "./adapters/lane";
-import { parseNotebook, notePending, addLine, setCopied, stopVerdict, uncopiedCount, sortedEntries, isFresh, EMPTY_NOTEBOOK, movedForward, catchUpWindow, jqlDate, recallFor, catchUpBrief, waitingCards, pickCardAnswer, finishCard, type NotebookState } from "./domain/notebook";
+import { notePending, addLine, setCopied, stopVerdict, uncopiedCount, sortedEntries, isFresh, movedForward, catchUpWindow, jqlDate, recallFor, catchUpBrief, waitingCards, pickCardAnswer, finishCard, type NotebookState } from "./domain/notebook";
 import type { NewShowTellCard, ShowTellCard } from "./domain/showTell";
 import { lessonTutor } from "./adapters/lessonTutor";
 import { buildStandup, standupDue, standupEmpty, kyivParts, type LaneNow as StandupLane } from "./domain/standup";
@@ -29,7 +29,8 @@ import { defaultName, loadProfile, seedProfile, serializeProfile, profilePath, l
 import { parseSimctlDevices, replacementSim } from "./domain/booth";
 import { androidSerial, iosBooted } from "./adapters/phone";
 import { seedSetup } from "./domain/laneSetup";
-import { existsSync, readFileSync, mkdirSync, writeFileSync, copyFileSync, statSync, renameSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync, writeFileSync, copyFileSync, statSync, promises as fs } from "node:fs";
+import { NotebookStore } from "./adapters/notebookStore";
 import { homedir } from "node:os";
 import { initLog, log } from "./log";
 import { startCacheProxy } from "./cacheProxy";
@@ -37,7 +38,7 @@ import { watchState, snapshotGate, calmNow, nextCalm, normalizeCalm, type CalmMo
 import { stuckLanes, wakePlan, scoutVerdict, wakeSign, type LaneNow, type Stuck } from "./domain/wake";
 import { sleepSign, moonPress, morningTelegram } from "./domain/sleep";
 import type { MorningPage } from "../shared/ipc";
-import { CHANNELS, EMPTY_JOB_STATS, EMPTY_FUEL, type Intent, type FirstRunView, type TownSnapshot, type NotebookView, type ShowTellView, type LessonAction, type StandupView, type WindowView, type CharacterId, type CharacterState, type Fuel, type FuelSign, type Gauge, type Attention, type OrderStatus, type TownTab, type AddingTown, type BoothView, type MailView, type MailLine, type JiraView, type JiraLine } from "../shared/ipc";
+import { CHANNELS, EMPTY_JOB_STATS, EMPTY_FUEL, type Intent, type FirstRunView, type TownSnapshot, type NotebookView, type ShowTellView, type LessonPictures, type LessonAction, type StandupView, type WindowView, type CharacterId, type CharacterState, type Fuel, type FuelSign, type Gauge, type Attention, type OrderStatus, type TownTab, type AddingTown, type BoothView, type MailView, type MailLine, type JiraView, type JiraLine } from "../shared/ipc";
 import { fmtClock, fmtWhen, fuelWord, fuelStale, previewOf } from "./adapters/guards";
 
 const IDLE_PREP = { status: "idle" as const, message: "" };
@@ -84,9 +85,27 @@ let adoptSupport: AdoptionSupport | null = null;
 // town's objects" — showTown() swaps them, so their 100+ readers stay as they are.
 interface Town { path: string; profile: TownProfile; log: EventLog; lanes: LaneManager; terminals: TerminalManager; adopt: AdoptionSupport | null }
 const towns = new Map<string, Town>();
+const openingTowns = new Map<string, Promise<Town>>();
 /** Towns whose folder could not be opened this launch (path → sign name): kept
  *  in the dropdown greyed as "folder missing", never dropped from the config. */
 const missingTowns = new Map<string, string>();
+const townOpenErrors = new Map<string, string>();
+class MissingTownFolder extends Error {}
+function rememberTownOpenFailure(townPath: string, error: unknown): void {
+  missingTowns.set(townPath, defaultName(townPath));
+  if (error instanceof MissingTownFolder) townOpenErrors.delete(townPath);
+  else townOpenErrors.set(townPath, "Could not read town data · retry");
+  log("town", error instanceof MissingTownFolder ? "folder missing" : "town data could not be read", { path: townPath, error: String(error) });
+}
+
+const townFolds = new WeakMap<EventLog, { seq: number; base: TownSnapshot }>();
+function townFold(log: EventLog): TownSnapshot {
+  const cached = townFolds.get(log);
+  if (cached && cached.seq === log.lastSeq) return cached.base;
+  const base = fold(log.all());
+  townFolds.set(log, { seq: log.lastSeq, base });
+  return base;
+}
 let currentTownPath: string | null = null;
 /** The "Add a town" card, while it is up (NOT First Run — that is over). */
 let addingTown: AddingTown | null = null;
@@ -114,8 +133,23 @@ async function seedTownIfEmpty(log: EventLog): Promise<void> {
  *  (everything lives in <project>/.bikini, AD-9). Callbacks are bound to THIS
  *  town's path, so a finish in a town that is not on screen still knows where it
  *  happened. Throws when the folder is gone — the caller keeps it listed as missing. */
-async function openTown(projectPath: string): Promise<Town> {
-  if (!existsSync(projectPath)) throw new Error("folder missing");
+function openTown(projectPath: string): Promise<Town> {
+  const opening = openingTowns.get(projectPath);
+  if (opening) return opening;
+  const loaded = towns.get(projectPath);
+  if (loaded) return Promise.resolve(loaded);
+  const result = loadTown(projectPath).finally(() => openingTowns.delete(projectPath));
+  openingTowns.set(projectPath, result);
+  return result;
+}
+
+async function loadTown(projectPath: string): Promise<Town> {
+  try {
+    if (!(await fs.stat(projectPath)).isDirectory()) throw new MissingTownFolder("project path is not a folder");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") throw new MissingTownFolder("folder missing");
+    throw e;
+  }
   // The profile: read <project>/.bikini/town.json, or seed + write it the first
   // time this build opens the town (Scout & Runner gets its three lanes here —
   // the table that used to live in code). .bikini is git-ignored: ports stay local.
@@ -143,7 +177,10 @@ async function openTown(projectPath: string): Promise<Town> {
     }
   }
   const townLog = new EventLog(path.join(projectPath, ".bikini"));
-  await townLog.load();
+  const history = await townLog.load();
+  if (history.status === "repaired") {
+    log("town", "recovered the event history", { projectPath, backup: history.backupPath, line: history.lineNumber });
+  }
   await seedTownIfEmpty(townLog);
   // Adopted lanes (S&R): a character labels an existing lane; git untouched.
   const adopt: AdoptionSupport | null = laneAdoption(projectPath, profile);
@@ -175,6 +212,7 @@ async function openTown(projectPath: string): Promise<Town> {
   towns.set(projectPath, town);
   townLanes.setMoon(sleepSince > 0); // a town opened at night is asleep too
   missingTowns.delete(projectPath);
+  townOpenErrors.delete(projectPath);
   log("project", "opened", { projectPath, town: profile.name, landing: profile.landing, adoption: adopt ? Object.keys(profile.lanes || {}) : null, terminalChars: [...TERMINAL_IDS] });
   // The Mailbox: pull requests on this town's GitHub repo (best effort, never blocks the town).
   void startMail(projectPath, profile);
@@ -234,13 +272,19 @@ function showTown(projectPath: string): void {
   const t = towns.get(projectPath);
   if (!t) return;
   if (currentTownPath !== projectPath) {
+    const switching = currentTownPath !== null;
     pointer?.close();
     if (openWindowId && openWindowId !== "krabs" && lanes) lanes.closePast(openWindowId);
     openWindowId = null;
     currentTownPath = projectPath;
     projectLog = t.log; lanes = t.lanes; terminals = t.terminals; adoptSupport = t.adopt;
     log("town", "shown", { projectPath, name: t.profile.name });
-    if (cfg.data.projectPath !== projectPath) void cfg.save({ projectPath });
+    if (switching || cfg.data.projectPath !== projectPath) {
+      void cfg.save({ projectPath }).catch((e) => {
+        log("town", "selection not saved", { error: String(e) });
+        toast("Could not remember the selected town.");
+      });
+    }
   }
   pushSnapshot();
 }
@@ -250,10 +294,16 @@ function townTabs(): TownTab[] {
   const inputs = cfg.data.towns.map(({ path: p }) => {
     const t = towns.get(p);
     if (!t) return { path: p, name: townNameOf(p), missing: true, characters: [] };
-    return { path: p, name: t.profile.name, characters: fold(t.log.all()).characters };
+    return { path: p, name: t.profile.name, characters: townFold(t.log).characters };
   });
   const tabs = townTabsFor(inputs, currentTownPath);
-  for (const t of tabs) { const n = forYouCount(mails.get(t.path)?.lines ?? []); if (n) t.mail = n; const j = jiraOf(t.path); if (j && jiraForYou(j.lines)) t.jira = jiraForYou(j.lines); }
+  for (const tab of tabs) {
+    tab.openError = townOpenErrors.get(tab.path);
+    const mail = forYouCount(mails.get(tab.path)?.lines ?? []);
+    const jira = jiraForYou(jiraOf(tab.path)?.lines ?? []);
+    if (mail) tab.mail = mail;
+    if (jira) tab.jira = jira;
+  }
   return tabs;
 }
 
@@ -376,22 +426,8 @@ function jiraOf(townPath: string | null): JiraBoard | null { const k = townPath 
 // kept per town in .bikini/notebook.json, drawn as the book on the street.
 // Maksym copies each line by hand and ticks it. The pure rules live in
 // domain/notebook.ts; here is the file and the wiring to the lanes.
-const notebooks = new Map<string, NotebookState>();
-function notebookFile(townPath: string): string { return path.join(townPath, ".bikini", "notebook.json"); }
-function notebookOf(townPath: string): NotebookState {
-  let st = notebooks.get(townPath);
-  if (!st) {
-    try { st = parseNotebook(JSON.parse(readFileSync(notebookFile(townPath), "utf8"))); }
-    catch { st = EMPTY_NOTEBOOK; }
-    notebooks.set(townPath, st);
-  }
-  return st;
-}
-function saveNotebook(townPath: string, st: NotebookState): void {
-  notebooks.set(townPath, st);
-  try { mkdirSync(path.dirname(notebookFile(townPath)), { recursive: true }); writeFileSync(notebookFile(townPath), JSON.stringify(st, null, 2) + "\n", "utf8"); }
-  catch (e) { log("notebook", "not saved", { townPath, error: String(e) }); }
-}
+const notebooks = new NotebookStore();
+const notebookOf = (townPath: string) => notebooks.get(townPath).state;
 /** A catch-up in flight per town: who writes the lines for which tickets. */
 const catchUps = new Map<string, { characterId: CharacterId; name: string; since: number; keys: string[] }>();
 function notebookViewFor(townPath: string | null, chars: TownSnapshot["characters"]): NotebookView | null {
@@ -408,7 +444,8 @@ function notebookViewFor(townPath: string | null, chars: TownSnapshot["character
     uncopied: uncopiedCount(st),
     owed: st.pending.map((p) => ({ key: p.key, characterId: p.characterId, name: nameOf(p.characterId), since: p.at })),
     site: jiraSite(),
-    canCatchUp: !!townJira.get(townPath) && jiraConfigured(),
+    canCatchUp: !notebooks.get(townPath).error && !!townJira.get(townPath) && jiraConfigured(),
+    error: notebooks.get(townPath).error,
     crew,
     catchingUp: catchUps.get(townPath) ?? null,
   };
@@ -430,12 +467,13 @@ async function catchUpFromTown(townPath: string, days: number, characterId: Char
   let issues: JiraRawIssue[];
   try { issues = await jiraClient.moved(project, jqlDate(w.from), jqlDate(w.to)); }
   catch (e: any) { toast(`Jira did not answer: ${String(e?.message || e).slice(0, 120)}`); log("notebook", "catch-up: Jira search failed", { error: String(e) }); return; }
-  const tickets = movedForward(issues, w.from, w.to, notebookOf(townPath));
+  let st = notebookOf(townPath);
+  if (notebooks.get(townPath).error) { toast("The notebook cannot be read. Its original file is preserved."); return; }
+  const tickets = movedForward(issues, w.from, w.to, st);
   log("notebook", "catch-up: tickets found", { project, days, from: new Date(w.from).toISOString(), searched: issues.length, without: tickets.map((x) => x.key) });
   if (!tickets.length) { toast(days <= 1 ? "Nothing of yours moved forward today that has no line." : `Nothing of yours moved forward in the last ${days} days that has no line.`); return; }
-  let st = notebookOf(townPath);
   for (const x of tickets) st = notePending(st, x.key, characterId, Date.now()).state;
-  saveNotebook(townPath, st);
+  if (!notebooks.save(townPath, st)) { toast("Could not save the notebook. Try again."); return; }
   const recalls = recallFor(tickets.map((x) => x.key), t.lanes.conversations());
   const repos = [...new Set([...towns.keys()].filter((p) => townJira.get(p) === project).map((p) => mails.get(p)?.repo).filter((r): r is string => !!r))];
   const brief = catchUpBrief({ tickets, recalls, site: jiraSite(), repos, from: w.from, to: w.to });
@@ -448,7 +486,7 @@ async function catchUpFromTown(townPath: string, days: number, characterId: Char
 function notebookTick(townPath: string, key: string, copied: boolean): void {
   const st = notebookOf(townPath);
   if (!st.entries.some((e) => e.key === key)) return;
-  saveNotebook(townPath, setCopied(st, key, copied, Date.now()));
+  if (!notebooks.save(townPath, setCopied(st, key, copied, Date.now()))) { toast("Could not save the notebook. Try again."); return; }
   log("notebook", copied ? "line copied" : "line unticked", { key });
   pushSnapshot();
 }
@@ -467,7 +505,9 @@ function keepCardPictures(townPath: string, key: string, card: NewShowTellCard):
     if (!size || size > CARD_PICTURE_MAX) return { error: `the picture "${file}" is empty or over 25 MB` };
     const dest = path.join(cardDir(townPath, key), name + path.extname(src).toLowerCase());
     try { mkdirSync(path.dirname(dest), { recursive: true }); copyFileSync(src, dest); } catch (e) { return { error: `the picture "${file}" could not be copied (${String(e).slice(0, 80)})` }; }
-    if (!pictureThumb(dest)) return { error: `the picture "${file}" is not an image the town can open` };
+    const thumb = pictureThumb(dest);
+    if (!thumb) return { error: `the picture "${file}" is not an image the town can open` };
+    storeCardThumb(dest, thumb);
     return dest;
   };
   const pictures: { file: string; caption: string }[] = [];
@@ -476,11 +516,29 @@ function keepCardPictures(townPath: string, key: string, card: NewShowTellCard):
   if (card.design) { const r = take(card.design, "design"); if (typeof r !== "string") return r; design = r; }
   return { ...card, pictures, design };
 }
-/** Pictures as data: URLs, made once per file (snapshots are frequent). */
-const cardThumbs = new Map<string, string | null>();
+/** Reuse the thumbnail made while validating the image. Keep recent cards only. */
+const cardThumbs = new Map<string, string>();
+function storeCardThumb(file: string, thumb: string): void {
+  cardThumbs.delete(file);
+  cardThumbs.set(file, thumb);
+  if (cardThumbs.size > 24) cardThumbs.delete(cardThumbs.keys().next().value!);
+}
 function cardThumb(file: string): string | null {
-  if (!cardThumbs.has(file)) cardThumbs.set(file, existsSync(file) ? pictureThumb(file) : null);
-  return cardThumbs.get(file) ?? null;
+  const thumb = cardThumbs.get(file) ?? pictureThumb(file);
+  if (thumb) storeCardThumb(file, thumb);
+  return thumb;
+}
+function lessonPictures(id: unknown): LessonPictures | null {
+  const lesson = activeLesson(id);
+  if (!lesson) return null;
+  const c = lesson.card;
+  return {
+    pictures: c.pictures.flatMap(({ file, caption }) => {
+      const src = cardThumb(file);
+      return src ? [{ src, caption }] : [];
+    }),
+    design: c.design ? cardThumb(c.design) : null,
+  };
 }
 const lessonId = (townPath: string, key: string) => JSON.stringify([townPath, key]);
 function showTellViewFor(townPath: string | null): ShowTellView | null {
@@ -492,8 +550,8 @@ function showTellViewFor(townPath: string | null): ShowTellView | null {
   return {
     id: lessonId(townPath, e.key), key: e.key, characterId: e.characterId, name: e.name || (ROSTER.find((r) => r.id === e.characterId)?.name ?? e.characterId),
     title: c.title, before: c.before, after: c.after, where: c.where,
-    pictures: c.pictures.map((p) => ({ src: cardThumb(p.file), caption: p.caption })).filter((p): p is { src: string; caption: string } => !!p.src),
-    design: c.design ? cardThumb(c.design) : null,
+    pictures: c.pictures.map(({ caption }) => ({ caption })),
+    design: !!c.design,
     noPictureBecause: c.noPictureBecause,
     goal: c.goal, work: c.work, questions: c.questions, picks: c.picks,
     more: waiting.length - 1,
@@ -522,8 +580,8 @@ function standupNow(): StandupView | null {
   return s;
 }
 async function standupSeen(): Promise<void> {
-  standupAsked = false;
   await cfg.save({ standupSeenDay: kyivParts(Date.now()).day });
+  standupAsked = false;
   log("standup", "card closed", { day: cfg.data.standupSeenDay });
   pushSnapshot();
 }
@@ -552,16 +610,7 @@ function applyLessonAction(action: LessonAction): boolean {
     case "finish": next = finishCard(state, entry.key, Date.now()); break;
     default: return false;
   }
-  if (next === state) return false;
-  const file = notebookFile(townPath);
-  try {
-    writeFileSync(file + ".lesson-tmp", JSON.stringify(next, null, 2) + "\n", "utf8");
-    renameSync(file + ".lesson-tmp", file);
-  } catch (e) {
-    log("notebook", "lesson progress not saved", { key: entry.key, error: String(e) });
-    return false;
-  }
-  notebooks.set(townPath, next);
+  if (next === state || !notebooks.save(townPath, next)) return false;
   if (action.type === "finish") log("notebook", "lesson completed", { key: entry.key });
   pushSnapshot();
   return true;
@@ -573,24 +622,30 @@ function notebookSupportFor(townPath: string): NotebookSupport {
     hasLine: (key) => notebookOf(townPath).entries.some((e) => e.key === key),
     pending: (key, characterId) => {
       const r = notePending(notebookOf(townPath), key, characterId, Date.now());
-      if (r.added) { saveNotebook(townPath, r.state); log("notebook", "a line is owed", { key, characterId }); pushSnapshot(); }
-      return r.added;
+      if (!r.added) return false;
+      if (!notebooks.save(townPath, r.state)) { toast("Could not record the ticket in the notebook."); return false; }
+      log("notebook", "a line is owed", { key, characterId }); pushSnapshot();
+      return true;
     },
     add: (characterId, key, sentence, cardIn) => {
       const name = ROSTER.find((r) => r.id === characterId)?.name ?? characterId;
       if (notebookOf(townPath).entries.some((e) => e.key === key)) return "dupe";
+      if (notebooks.get(townPath).error) return { error: "the notebook could not be read; its original file is preserved" };
       const kept = keepCardPictures(townPath, key, cardIn);
       if ("error" in kept) { log("notebook", "card refused — its pictures", { key, characterId, error: kept.error }); return kept; }
       const card: ShowTellCard = { ...kept, picks: [], seenAt: null, right: null };
       const r = addLine(notebookOf(townPath), { key, sentence, characterId, name, at: Date.now(), card });
-      if (r.result === "new") { saveNotebook(townPath, r.state); log("notebook", "line written", { key, characterId, sentence }); pushSnapshot(); }
+      if (r.result === "new") {
+        if (!notebooks.save(townPath, r.state)) return { error: "the notebook could not be saved" };
+        log("notebook", "line written", { key, characterId, sentence }); pushSnapshot();
+      }
       else log("notebook", "line refused — the key already has one", { key, characterId, by: r.existing?.characterId });
       return r.result;
     },
     stopVerdict: (characterId, stopHookActive) => {
       const v = stopVerdict(notebookOf(townPath), characterId, stopHookActive);
       if (!v.block) return null;
-      saveNotebook(townPath, v.state);
+      if (!notebooks.save(townPath, v.state)) { toast("Could not save the notebook reminder."); return null; }
       log("notebook", "finish refused once — the line is owed", { key: v.key, characterId });
       return v.reason;
     },
@@ -621,13 +676,17 @@ async function startJira(townPath: string, profile: TownProfile): Promise<void> 
   if (jiras.has(project)) return; // another town already reads this board
   if (!jiraConfigured()) { log("jira", "no token yet — the page shows the paste box", { town: profile.name, project }); return; }
   if (!jiraClient) jiraClient = new JiraClient(jiraSite(), cfg.data.jiraEmail!, cfg.data.jiraToken!);
-  let me: { accountId: string; displayName: string };
-  try { me = await jiraClient.myself(); } catch (e: any) { log("jira", "token check failed", { project, error: String(e?.message || e) }); jiras.set(project, { project, me: "", meName: "", raw: { issues: [], comments: {} }, lines: [], plate: [], open: 0, checkedAt: 0, error: String(e?.message || e), timer: null, busy: false, pinged: new Set(), seen: new Set(), handled: new Set(), sweeping: null, onIt: new Map() }); pushSnapshot(); return; }
-  const b: JiraBoard = { project, me: me.accountId, meName: me.displayName, raw: { issues: [], comments: {} }, lines: [], plate: [], open: 0, checkedAt: 0, error: null, timer: null, busy: false, pinged: loadJiraSet("pings", project), seen: loadJiraSet("seen", project), handled: loadJiraSet("handled", project), sweeping: null, onIt: loadJiraOnIt(project) };
+  // Claim the board before the first network await. The two HighCap towns
+  // share one project and can both reach this function during startup.
+  const b: JiraBoard = {
+    project, me: "", meName: "", raw: { issues: [], comments: {} },
+    lines: [], plate: [], open: 0, checkedAt: 0, error: null, timer: null, busy: false,
+    pinged: loadJiraSet("pings", project), seen: loadJiraSet("seen", project),
+    handled: loadJiraSet("handled", project), sweeping: null, onIt: loadJiraOnIt(project),
+  };
   jiras.set(project, b);
-  log("jira", "board up", { project, me: me.displayName, everySec: JIRA_EVERY_SEC });
-  await pollJira(project);
   b.timer = setInterval(() => void pollJira(project), JIRA_EVERY_SEC * 1000);
+  await pollJira(project);
 }
 
 /** Lines from the last raw answer (after a look, or after Maksym looked at the page). */
@@ -640,10 +699,20 @@ function relineJira(b: JiraBoard): void {
 /** One look at Jira: tickets + comments → lines. New "for you" lines ring and ping, once each. */
 async function pollJira(project: string): Promise<void> {
   const b = jiras.get(project);
-  if (!b || b.busy || !jiraClient) return;
+  const client = jiraClient;
+  if (!b || b.busy || !client) return;
+  const isCurrent = () => jiras.get(project) === b && jiraClient === client;
   b.busy = true; pushSnapshot();
   try {
-    b.raw = await jiraClient.board(project, b.me);
+    if (!b.me) {
+      const me = await client.myself();
+      if (!isCurrent()) return;
+      b.me = me.accountId; b.meName = me.displayName;
+      log("jira", "board up", { project, me: me.displayName, everySec: JIRA_EVERY_SEC });
+    }
+    const raw = await client.board(project, b.me);
+    if (!isCurrent()) return;
+    b.raw = raw;
     relineJira(b);
     b.checkedAt = Date.now(); b.error = null;
     const fresh = newJiraPings(jiraLinesOf(b), b.pinged);
@@ -655,6 +724,7 @@ async function pollJira(project: string): Promise<void> {
       notifyTgJira(project, fresh);
     }
   } catch (e: any) {
+    if (!isCurrent()) return;
     b.error = e?.message || String(e);
     log("jira", "look at Jira failed", { project, error: b.error });
   } finally { b.busy = false; }
@@ -680,8 +750,10 @@ function jiraViewFor(townPath: string | null, chars: TownSnapshot["characters"])
   const crew = chars.filter((x) => !x.isHomeBase && !x.reviewer).map((x) => ({ id: x.id, name: x.name, available: !TERMINAL_IDS.has(x.id) && x.state === "idle" && !(L?.isWorking(x.id) ?? false) }));
   const b = jiras.get(project);
   if (!b) return { project, site: jiraSite(), configured: jiraConfigured(), email: cfg.data.jiraEmail, checkedAt: 0, checking: false, forYou: 0, lines: [], plate: [], open: 0, error: null, crew, sweeping: null };
-  const sw = b.sweeping && (L?.isWorking(b.sweeping.characterId) ?? false) ? { characterId: b.sweeping.characterId, name: b.sweeping.name, since: b.sweeping.since } : null;
-  if (b.sweeping && !sw) b.sweeping = null; // stopped cooking (finished, or the app restarted mid-sweep)
+  const sweep = b.sweeping;
+  const sw = sweep && lanesOf(sweep.townPath)?.isWorking(sweep.characterId)
+    ? { characterId: sweep.characterId, name: sweep.name, since: sweep.since }
+    : null;
   const lines = jiraLinesOf(b);
   return { project, site: jiraSite(), configured: true, email: cfg.data.jiraEmail, checkedAt: b.checkedAt, checking: b.busy, forYou: jiraForYou(lines), lines, plate: b.plate, open: b.open, error: b.error, crew, sweeping: sw };
 }
@@ -754,8 +826,11 @@ async function saveJiraSettings(email: string, token: string, site: string): Pro
   const e = email.trim(), t = token.trim(), s = (site.trim() || "https://empat.atlassian.net").replace(/\/+$/, "");
   if (!e || !t) { toast("Both the email and the token are needed."); return; }
   const probe = new JiraClient(s, e, t);
-  try { const me = await probe.myself(); toast(`Jira knows this token as ${me.displayName}. Saved.`); } catch (err: any) { toast(`Jira did not accept it — ${String(err?.message || err)}. Nothing saved.`); return; }
-  await cfg.save({ jiraEmail: e, jiraToken: t, jiraSite: s });
+  let me: Awaited<ReturnType<JiraClient["myself"]>>;
+  try { me = await probe.myself(); } catch (err: any) { toast(`Jira did not accept it — ${String(err?.message || err)}. Nothing saved.`); return; }
+  try { await cfg.save({ jiraEmail: e, jiraToken: t, jiraSite: s }); }
+  catch (error) { log("jira", "settings not saved", { error: String(error) }); toast("Jira settings could not be saved."); return; }
+  toast(`Jira knows this token as ${me.displayName}. Saved.`);
   jiraClient = probe;
   for (const b of jiras.values()) if (b.timer) clearInterval(b.timer);
   jiras.clear();
@@ -1189,8 +1264,9 @@ async function pressMoon(from: "button" | "telegram"): Promise<string> {
   const was = sleepSince > 0;
   const r = moonPress(was, awayCount());
   log("sleep", "moon pressed", { from, was, away: awayCount(), now: r.moon, morning: r.morning });
-  sleepSince = r.moon ? (was ? sleepSince : Date.now()) : 0;
-  await cfg.save({ sleepSince });
+  const nextSleep = r.moon ? (was ? sleepSince : Date.now()) : 0;
+  await cfg.save({ sleepSince: nextSleep });
+  sleepSince = nextSleep;
   for (const t of towns.values()) t.lanes.setMoon(r.moon);
   let said: string;
   if (r.moon) said = "🌙 Sleep mode is on — nobody waits for you. Characters take their own default and write it down, park the hard questions, keep cooking at check-ins, and never merge, post a review, message people or create Jira tickets. /sleep again when you are back.";
@@ -1704,7 +1780,8 @@ function buildOrders(chars: TownSnapshot["characters"]): TownSnapshot["orders"] 
 }
 
 function snapshot(): TownSnapshot {
-  const base = projectLog ? fold(projectLog.all()) : emptyTown();
+  const state = projectLog ? townFold(projectLog) : emptyTown();
+  const base = { ...state, characters: state.characters.map((c) => ({ ...c })) };
   // The chalk line lives in the lane (not the event log) — fill it in here.
   if (lanes) for (const c of base.characters) { if (!c.isHomeBase) { const v = lanes.view(c.id); c.note = v.note; c.noteAt = v.noteAt; c.attention = attentionFor(c.id, c.state); c.booth = v.booth; } }
   applyFixture(base); // dev/screenshot hook only (BIKINI_FIXTURE) — a no-op in normal runs
@@ -1845,7 +1922,7 @@ function onLaneChange(): void {
 async function markSeenIfWatching(): Promise<void> {
   if (!projectLog || openWindowId == null || !win || !win.isVisible()) return;
   const id = openWindowId;
-  const c = fold(projectLog.all()).characters.find((x) => x.id === id);
+  const c = townFold(projectLog).characters.find((x) => x.id === id);
   // "Calling" but not working and not awaiting a permission answer = a finished
   // or burned result. You're looking at it → mark seen (persisted, so it stays
   // Idle after you close). A pending permission ask still needs your answer, so
@@ -1892,7 +1969,9 @@ async function finishAddTown(folder: string, landing: "none" | "auto", device: D
     pushSnapshot();
     return;
   }
-  if (!cfg.data.towns.some((t) => t.path === folder)) await cfg.save({ towns: [...cfg.data.towns, { path: folder }] });
+  if (!cfg.data.towns.some((t) => t.path === folder)) {
+    await cfg.save(({ towns }) => ({ towns: towns.some((t) => t.path === folder) ? towns : [...towns, { path: folder }] }));
+  }
   try { await openTown(folder); }
   catch (e) {
     log("town", "could not open the new town", { folder, error: String(e) });
@@ -1925,6 +2004,7 @@ async function handleIntent(intent: Intent): Promise<void> {
   switch (intent.type) {
     case "rendererReady":
       pushSnapshot();
+      if (cfg.loadProblem) toast("The saved town settings could not be read. The file is preserved.");
       // On resume directly into the Claude step, run the check once.
       if (firstRun && firstRun.step === "claude" && firstRun.claude.status === "idle") void runClaudeCheck();
       break;
@@ -2017,7 +2097,7 @@ async function handleIntent(intent: Intent): Promise<void> {
       // A town whose folder was missing at launch may be back (a drive plugged in).
       if (cfg.data.towns.some((t) => t.path === intent.path)) {
         try { await openTown(intent.path); showTown(intent.path); }
-        catch (e) { log("town", "still missing", { path: intent.path, error: String(e) }); pushSnapshot(); }
+        catch (e) { rememberTownOpenFailure(intent.path, e); toast(e instanceof MissingTownFolder ? "The town folder is missing." : "The town data could not be read."); pushSnapshot(); }
       }
       break;
     }
@@ -2087,9 +2167,9 @@ async function handleIntent(intent: Intent): Promise<void> {
     case "forgetTown": {
       // Only a MISSING town can be forgotten (its folder is gone — e.g. Scout &
       // Runner, 2026-10-05). An open town has lanes; it stays.
-      if (towns.has(intent.path)) { log("town", "forget refused — town is open", { path: intent.path }); break; }
+      if (towns.has(intent.path) || townOpenErrors.has(intent.path)) { log("town", "forget refused — folder is still present", { path: intent.path }); break; }
       if (!cfg.data.towns.some((t) => t.path === intent.path)) break;
-      await cfg.save({ towns: cfg.data.towns.filter((t) => t.path !== intent.path) });
+      await cfg.save(({ towns }) => ({ towns: towns.filter((t) => t.path !== intent.path) }));
       missingTowns.delete(intent.path);
       log("town", "forgotten", { path: intent.path });
       pushSnapshot();
@@ -2153,7 +2233,7 @@ async function handleIntent(intent: Intent): Promise<void> {
       if (intent.id === "krabs") emitSoundCue(curTown(), "krabs", "start");
       // Opening a finished (Calling, not working) Character means the result is
       // now seen → clears the dot back to Idle (FR-4; AD-12 refinement later).
-      const c = (projectLog ? fold(projectLog.all()).characters : []).find((x) => x.id === intent.id);
+      const c = (projectLog ? townFold(projectLog).characters : []).find((x) => x.id === intent.id);
       if (c && c.state === "calling" && !(lanes?.isWorking(intent.id) ?? false)) {
         await projectLog!.append({ type: "CharacterStateChanged", id: intent.id, state: "idle" });
       }
@@ -2343,14 +2423,14 @@ async function handleIntent(intent: Intent): Promise<void> {
       break;
 
     case "cycleCalm":
-      calmMode = nextCalm(calmMode);
-      await cfg.save({ calm: calmMode });
+      await cfg.save(({ calm }) => ({ calm: nextCalm(normalizeCalm(calm)) }));
+      calmMode = normalizeCalm(cfg.data.calm);
       pushSnapshot();
       break;
 
     case "toggleMute":
-      muted = !muted;
-      await cfg.save({ muted });
+      await cfg.save(({ muted: current }) => ({ muted: !current }));
+      muted = cfg.data.muted;
       pushSnapshot();
       break;
   }
@@ -2503,6 +2583,7 @@ app.whenReady().then(async () => {
   }
   cfg = new AppConfig(app.getPath("userData"));
   await cfg.load();
+  if (cfg.loadProblem) log("app", "config could not be read", { error: cfg.loadProblem });
   muted = cfg.data.muted;
   calmMode = normalizeCalm(cfg.data.calm);
   sleepSince = Number(cfg.data.sleepSince) > 0 ? Number(cfg.data.sleepSince) : 0;
@@ -2514,7 +2595,7 @@ app.whenReady().then(async () => {
     // logged, skipped, and stays in the dropdown greyed as "folder missing".
     for (const t of cfg.data.towns) {
       try { await openTown(t.path); }
-      catch (e) { missingTowns.set(t.path, defaultName(t.path)); log("town", "folder missing — kept in the list, greyed", { path: t.path, error: String(e) }); }
+      catch (e) { rememberTownOpenFailure(t.path, e); }
     }
     const show = towns.has(cfg.data.projectPath) ? cfg.data.projectPath : towns.keys().next().value;
     if (show) showTown(show); else log("town", "no town could be opened — the street stays empty");
@@ -2535,8 +2616,15 @@ app.whenReady().then(async () => {
   // Dev/screenshot hook: open a Character's window on launch.
   if (process.env.BIKINI_OPEN && !firstRun) openWindowId = process.env.BIKINI_OPEN as CharacterId;
 
-  ipcMain.on(CHANNELS.intent, (_e, intent: Intent) => { void handleIntent(intent); });
+  ipcMain.on(CHANNELS.intent, (_e, intent: Intent) => {
+    void handleIntent(intent).catch((error) => {
+      log("intent", "action failed", { type: intent?.type, error: String(error) });
+      toast("The town could not finish that action. Check the diagnostic log.");
+      pushSnapshot();
+    });
+  });
   ipcMain.handle(CHANNELS.lessonAction, (_e, action: LessonAction) => applyLessonAction(action));
+  ipcMain.handle(CHANNELS.lessonPictures, (_e, id: unknown) => lessonPictures(id));
   ipcMain.handle(CHANNELS.lessonTutor, (_e, request) => {
     const lesson = activeLesson(request?.id);
     if (!lesson) return { ok: false, error: "Ця контрольна вже закрита." };
@@ -2564,7 +2652,7 @@ app.whenReady().then(async () => {
     onChange: pushSnapshot,
     toast,
     viewFor: (id) => cfg.data.pointerView?.[id] ?? "desktop",
-    saveView: (id, view) => cfg.save({ pointerView: { ...(cfg.data.pointerView || {}), [id]: view } }),
+    saveView: (id, view) => cfg.save(({ pointerView }) => ({ pointerView: { ...pointerView, [id]: view } })),
   });
   await createWindow();
   // Dev/screenshot hooks only: BIKINI_POINT=1 opens "Point at it" on the launched

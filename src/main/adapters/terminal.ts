@@ -265,7 +265,7 @@ export class TerminalManager {
 
 export interface TermSession { sessionId: string; title: string; mtime: number; }
 
-const listCache = new Map<string, { at: number; list: TermSession[] }>();
+const listCache = new Map<string, { at: number; limit: number; list: TermSession[] }>();
 
 /** Claude's cwd → project-dir name: every non-alphanumeric char becomes "-". */
 function escapeCwd(p: string): string { return p.replace(/[^a-zA-Z0-9]/g, "-"); }
@@ -303,23 +303,24 @@ function firstUserTitle(file: string): string | null {
 export function listClaudeSessions(worktree: string, limit = 12): TermSession[] {
   const cached = listCache.get(worktree);
   const now = Date.now();
-  if (cached && now - cached.at < 3000) return cached.list;
+  if (cached && now - cached.at < 3000 && (cached.limit >= limit || cached.list.length < cached.limit)) {
+    return cached.list.slice(0, limit);
+  }
 
   const dir = path.join(os.homedir(), ".claude", "projects", escapeCwd(worktree));
   let list: TermSession[] = [];
   try {
     const files = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl"));
-    list = files.map((f) => {
+    const recent = files.map((f) => {
       const full = path.join(dir, f);
       let mtime = 0; try { mtime = fs.statSync(full).mtimeMs; } catch { /* ignore */ }
-      const sessionId = f.replace(/\.jsonl$/, "");
-      const title = (firstUserTitle(full) || "a past session").replace(/\s+/g, " ").slice(0, 40);
-      return { sessionId, title, mtime };
-    });
-    list.sort((a, b) => b.mtime - a.mtime);
-    list = list.slice(0, limit);
+      return { sessionId: f.replace(/\.jsonl$/, ""), full, mtime };
+    }).sort((a, b) => b.mtime - a.mtime).slice(0, limit);
+    list = recent.map(({ sessionId, full, mtime }) => ({
+      sessionId, mtime, title: (firstUserTitle(full) || "a past session").replace(/\s+/g, " ").slice(0, 40),
+    }));
   } catch { list = []; } // dir doesn't exist yet (no sessions) → empty
 
-  listCache.set(worktree, { at: now, list });
+  listCache.set(worktree, { at: now, limit, list });
   return list;
 }
