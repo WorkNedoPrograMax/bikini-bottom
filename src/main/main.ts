@@ -19,8 +19,9 @@ import { ghLogin, repoOf, fetchPulls, viewPull, mergePull as ghMergePull, reques
 import { JiraClient } from "./adapters/jira";
 import { jiraLines, jiraForYou, newJiraPings, plateCounts, projectFromLifecycle, ticketKeyOf, moveAfterMerge, sweepBrief, markJiraOnIt, canHandJira, townForTicket, jiraBrief, type JiraRawIssue, type JiraRawComment } from "./domain/jira";
 import { LaneManager, pictureThumb, type AdoptionSupport, type NotebookSupport } from "./adapters/lane";
-import { parseNotebook, notePending, addLine, setCopied, stopVerdict, uncopiedCount, sortedEntries, isFresh, EMPTY_NOTEBOOK, movedForward, catchUpWindow, jqlDate, recallFor, catchUpBrief, waitingCards, markCardSeen, type NotebookState } from "./domain/notebook";
-import type { ShowTellCard } from "./domain/showTell";
+import { parseNotebook, notePending, addLine, setCopied, stopVerdict, uncopiedCount, sortedEntries, isFresh, EMPTY_NOTEBOOK, movedForward, catchUpWindow, jqlDate, recallFor, catchUpBrief, waitingCards, pickCardAnswer, finishCard, type NotebookState } from "./domain/notebook";
+import type { NewShowTellCard, ShowTellCard } from "./domain/showTell";
+import { lessonTutor } from "./adapters/lessonTutor";
 import { buildStandup, standupDue, standupEmpty, kyivParts, type LaneNow as StandupLane } from "./domain/standup";
 import { PointerManager } from "./adapters/pointer/manager";
 import { TerminalManager, listClaudeSessions } from "./adapters/terminal";
@@ -28,7 +29,7 @@ import { defaultName, loadProfile, seedProfile, serializeProfile, profilePath, l
 import { parseSimctlDevices, replacementSim } from "./domain/booth";
 import { androidSerial, iosBooted } from "./adapters/phone";
 import { seedSetup } from "./domain/laneSetup";
-import { existsSync, readFileSync, mkdirSync, writeFileSync, copyFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync, writeFileSync, copyFileSync, statSync, renameSync } from "node:fs";
 import { homedir } from "node:os";
 import { initLog, log } from "./log";
 import { startCacheProxy } from "./cacheProxy";
@@ -36,7 +37,7 @@ import { watchState, snapshotGate, calmNow, nextCalm, normalizeCalm, type CalmMo
 import { stuckLanes, wakePlan, scoutVerdict, wakeSign, type LaneNow, type Stuck } from "./domain/wake";
 import { sleepSign, moonPress, morningTelegram } from "./domain/sleep";
 import type { MorningPage } from "../shared/ipc";
-import { CHANNELS, EMPTY_JOB_STATS, EMPTY_FUEL, type Intent, type FirstRunView, type TownSnapshot, type NotebookView, type ShowTellView, type StandupView, type WindowView, type CharacterId, type CharacterState, type Fuel, type FuelSign, type Gauge, type Attention, type OrderStatus, type TownTab, type AddingTown, type BoothView, type MailView, type MailLine, type JiraView, type JiraLine } from "../shared/ipc";
+import { CHANNELS, EMPTY_JOB_STATS, EMPTY_FUEL, type Intent, type FirstRunView, type TownSnapshot, type NotebookView, type ShowTellView, type LessonAction, type StandupView, type WindowView, type CharacterId, type CharacterState, type Fuel, type FuelSign, type Gauge, type Attention, type OrderStatus, type TownTab, type AddingTown, type BoothView, type MailView, type MailLine, type JiraView, type JiraLine } from "../shared/ipc";
 import { fmtClock, fmtWhen, fuelWord, fuelStale, previewOf } from "./adapters/guards";
 
 const IDLE_PREP = { status: "idle" as const, message: "" };
@@ -457,7 +458,7 @@ function notebookTick(townPath: string, key: string, copied: boolean): void {
 const CARD_PICTURE_MAX = 25 * 1024 * 1024;
 function cardDir(townPath: string, key: string): string { return path.join(townPath, ".bikini", "cards", key); }
 /** Copy the card's pictures into the town → the card with town paths, or what is wrong. */
-function keepCardPictures(townPath: string, key: string, card: Omit<ShowTellCard, "seenAt" | "right">): Omit<ShowTellCard, "seenAt" | "right"> | { error: string } {
+function keepCardPictures(townPath: string, key: string, card: NewShowTellCard): NewShowTellCard | { error: string } {
   const take = (file: string, name: string): string | { error: string } => {
     const src = file.startsWith("~") ? path.join(homedir(), file.slice(1)) : file;
     if (!path.isAbsolute(src)) return { error: `the picture "${file}" must be an absolute path` };
@@ -481,6 +482,7 @@ function cardThumb(file: string): string | null {
   if (!cardThumbs.has(file)) cardThumbs.set(file, existsSync(file) ? pictureThumb(file) : null);
   return cardThumbs.get(file) ?? null;
 }
+const lessonId = (townPath: string, key: string) => JSON.stringify([townPath, key]);
 function showTellViewFor(townPath: string | null): ShowTellView | null {
   if (!townPath) return null;
   const waiting = waitingCards(notebookOf(townPath));
@@ -488,12 +490,12 @@ function showTellViewFor(townPath: string | null): ShowTellView | null {
   if (!e?.card) return null;
   const c = e.card;
   return {
-    key: e.key, characterId: e.characterId, name: e.name || (ROSTER.find((r) => r.id === e.characterId)?.name ?? e.characterId),
+    id: lessonId(townPath, e.key), key: e.key, characterId: e.characterId, name: e.name || (ROSTER.find((r) => r.id === e.characterId)?.name ?? e.characterId),
     title: c.title, before: c.before, after: c.after, where: c.where,
     pictures: c.pictures.map((p) => ({ src: cardThumb(p.file), caption: p.caption })).filter((p): p is { src: string; caption: string } => !!p.src),
     design: c.design ? cardThumb(c.design) : null,
     noPictureBecause: c.noPictureBecause,
-    question: c.question, options: c.options, answer: c.answer,
+    goal: c.goal, work: c.work, questions: c.questions, picks: c.picks,
     more: waiting.length - 1,
     site: jiraSite(),
   };
@@ -532,13 +534,37 @@ setInterval(() => {
   if (due !== standupWasDue) { standupWasDue = due; if (due) log("standup", "card up"); pushSnapshot(); }
 }, 60_000);
 
-function showTellAnswered(townPath: string, key: string, picked: number): void {
-  const st = notebookOf(townPath);
-  const e = st.entries.find((x) => x.key === key);
-  if (!e?.card || e.card.seenAt != null) return;
-  saveNotebook(townPath, markCardSeen(st, key, picked, Date.now()));
-  log("notebook", "card answered", { key, right: picked === e.card.answer });
+function activeLesson(id: unknown) {
+  const townPath = currentTownPath;
+  if (!townPath || firstRun) return null;
+  const state = notebookOf(townPath);
+  const entry = waitingCards(state)[0];
+  return entry?.card && id === lessonId(townPath, entry.key) ? { townPath, state, entry, card: entry.card } : null;
+}
+
+function applyLessonAction(action: LessonAction): boolean {
+  const lesson = activeLesson(action?.id);
+  if (!lesson) return false;
+  const { townPath, state, entry } = lesson;
+  let next: NotebookState;
+  switch (action.type) {
+    case "pick": next = pickCardAnswer(state, entry.key, action.index, action.picked); break;
+    case "finish": next = finishCard(state, entry.key, Date.now()); break;
+    default: return false;
+  }
+  if (next === state) return false;
+  const file = notebookFile(townPath);
+  try {
+    writeFileSync(file + ".lesson-tmp", JSON.stringify(next, null, 2) + "\n", "utf8");
+    renameSync(file + ".lesson-tmp", file);
+  } catch (e) {
+    log("notebook", "lesson progress not saved", { key: entry.key, error: String(e) });
+    return false;
+  }
+  notebooks.set(townPath, next);
+  if (action.type === "finish") log("notebook", "lesson completed", { key: entry.key });
   pushSnapshot();
+  return true;
 }
 
 /** What the lane engine may do to this town's notebook. */
@@ -555,7 +581,7 @@ function notebookSupportFor(townPath: string): NotebookSupport {
       if (notebookOf(townPath).entries.some((e) => e.key === key)) return "dupe";
       const kept = keepCardPictures(townPath, key, cardIn);
       if ("error" in kept) { log("notebook", "card refused — its pictures", { key, characterId, error: kept.error }); return kept; }
-      const card: ShowTellCard = { ...kept, seenAt: null, right: null };
+      const card: ShowTellCard = { ...kept, picks: [], seenAt: null, right: null };
       const r = addLine(notebookOf(townPath), { key, sentence, characterId, name, at: Date.now(), card });
       if (r.result === "new") { saveNotebook(townPath, r.state); log("notebook", "line written", { key, characterId, sentence }); pushSnapshot(); }
       else log("notebook", "line refused — the key already has one", { key, characterId, by: r.existing?.characterId });
@@ -2033,9 +2059,6 @@ async function handleIntent(intent: Intent): Promise<void> {
     case "standupShow":
       standupAsked = true; pushSnapshot();
       break;
-    case "showTellAnswered":
-      if (currentTownPath) showTellAnswered(currentTownPath, String(intent.key || ""), Number(intent.picked));
-      break;
     case "notebookCopied":
       if (currentTownPath) notebookTick(currentTownPath, String(intent.key || ""), !!intent.copied);
       break;
@@ -2513,6 +2536,12 @@ app.whenReady().then(async () => {
   if (process.env.BIKINI_OPEN && !firstRun) openWindowId = process.env.BIKINI_OPEN as CharacterId;
 
   ipcMain.on(CHANNELS.intent, (_e, intent: Intent) => { void handleIntent(intent); });
+  ipcMain.handle(CHANNELS.lessonAction, (_e, action: LessonAction) => applyLessonAction(action));
+  ipcMain.handle(CHANNELS.lessonTutor, (_e, request) => {
+    const lesson = activeLesson(request?.id);
+    if (!lesson) return { ok: false, error: "Ця контрольна вже закрита." };
+    return lessonTutor(app.getPath("userData"), lesson.entry, lesson.card, request);
+  });
 
   // Real-terminal channels (squid). The renderer's xterm drives a live pty.
   ipcMain.on(CHANNELS.termOpen, (_e, p: { id: CharacterId; cols: number; rows: number }) => {

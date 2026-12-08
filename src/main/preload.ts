@@ -3,11 +3,17 @@
 // no fs, no direct SDK/git access ever reaches the view.
 
 import { contextBridge, ipcRenderer, clipboard } from "electron";
-import { CHANNELS, type Intent, type TownSnapshot, type SoundCue, type Toast, type CharacterId } from "../shared/ipc";
+import { CHANNELS, type Intent, type TownSnapshot, type SoundCue, type Toast, type CharacterId, type LessonAction, type TutorRequest, type TutorReply } from "../shared/ipc";
 
 contextBridge.exposeInMainWorld("town", {
   send(intent: Intent) {
     ipcRenderer.send(CHANNELS.intent, intent);
+  },
+  lessonAction(action: LessonAction): Promise<boolean> {
+    return ipcRenderer.invoke(CHANNELS.lessonAction, action);
+  },
+  lessonTutor(request: TutorRequest): Promise<TutorReply> {
+    return ipcRenderer.invoke(CHANNELS.lessonTutor, request);
   },
   // Copy text to the clipboard (Electron's clipboard, reliable under file://).
   copy(text: string) {

@@ -927,7 +927,7 @@ html, body {
 .st-face { width: 58px; height: 58px; object-fit: contain; }
 .st-who { flex: 1; }
 .st-kicker { font-family: var(--disp); font-size: 14px; color: #5b6b74; }
-.st-title { font-family: var(--disp); font-size: 28px; line-height: 1.15; }
+.st-title { font-family: var(--disp); font-size: 28px; line-height: 1.15; margin: 0; }
 .st-key { font-size: 13px; color: #2275a8; text-decoration: none; }
 .st-more { font-family: var(--disp); font-size: 13px; color: #5b6b74; background: #efe6d2; border-radius: 999px; padding: 4px 10px; }
 .st-body { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); gap: 24px; align-items: start; }
@@ -945,8 +945,7 @@ html, body {
 .st-label { font-family: var(--disp); font-size: 13px; text-transform: uppercase; letter-spacing: 1px; color: #5b6b74; }
 .st-text { font-size: 17px; line-height: 1.35; margin-top: 4px; }
 .st-where { margin: 12px 2px 0; font-size: 16px; }
-.st-q { margin-top: 14px; border-top: 2px dashed #e3d8c2; padding-top: 14px; }
-.st-qtext { font-family: var(--disp); font-size: 20px; margin-bottom: 10px; }
+.st-qtext { font-family: var(--disp); font-size: 20px; margin: 6px 0 12px; }
 .st-opts { display: flex; flex-direction: column; gap: 8px; }
 .st-opt { text-align: left; font: inherit; font-size: 16px; padding: 10px 14px; border-radius: 10px; border: 2px solid #e3d8c2; background: #fff; cursor: pointer; color: inherit; }
 .st-opt:hover:not(:disabled) { border-color: #2275a8; }
@@ -955,6 +954,33 @@ html, body {
 .st-opt.wrong { border-color: #d6452a; background: #ffe1dc; }
 .st-verdict { margin-top: 10px; font-size: 15px; }
 .st-done { margin-top: 12px; font-family: var(--disp); font-size: 18px; padding: 10px 26px; border-radius: 999px; border: none; background: var(--coral); color: #fff; cursor: pointer; }
+
+/* Ticket lesson and its tutor share the completion card. */
+.st-card [hidden] { display: none; }
+.st-tour .st-pic img { max-height: 42vh; }
+.st-zoom { display: block; padding: 0; border: 0; background: transparent; cursor: zoom-in; }
+.st-lesson { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 0.85fr); gap: 24px; align-items: start; }
+.st-quiz, .st-tutor { min-width: 0; }
+.st-step { padding-top: 10px; }
+.st-recap { margin-top: 18px; border-top: 1px solid #e3d8c2; padding-top: 12px; }
+.st-recap summary { cursor: pointer; color: #2a6781; font-weight: 700; }
+.st-recap .st-body { grid-template-columns: 1fr; gap: 12px; padding-top: 12px; }
+.st-recap .st-pic img { max-height: 25vh; }
+.st-tutor { background: #e9f4f4; border: 1px solid #bedbdc; border-radius: 14px; padding: 14px; }
+.st-tutor-title { font-family: var(--disp); font-size: 20px; margin: 0 0 10px; }
+.st-transcript { min-height: 95px; max-height: 34vh; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
+.st-chat-line { margin: 0; padding: 8px 10px; border-radius: 10px; background: #fff; align-self: flex-start; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.4; }
+.st-chat-line.user { background: #cae6e6; align-self: flex-end; }
+.st-shortcuts, .st-compose { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.st-quiet-btn { border: 1px solid #85aeb2; border-radius: 9px; padding: 7px 10px; background: #fff; color: #154c54; font: inherit; cursor: pointer; }
+.st-quiet-btn:disabled { opacity: 0.55; cursor: wait; }
+.st-input { flex: 1 1 130px; min-width: 0; padding: 8px 10px; border-radius: 9px; border: 1px solid #85aeb2; font: inherit; }
+.st-error, .st-chat-status { color: #704735; font-size: 14px; }
+.st-error:not(:empty), .st-chat-status:not(:empty) { margin-top: 8px; }
+@media (max-width: 720px) {
+  .st-lesson, .st-body { grid-template-columns: 1fr; gap: 14px; }
+  .st-card { padding: 16px; }
+}
 
 /* The stand-up card: the show-and-tell overlay, one column, three short lists. Above show and tell. */
 .showtell.standup { z-index: 910; }

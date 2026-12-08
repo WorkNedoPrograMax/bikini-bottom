@@ -1,13 +1,10 @@
-// Show and tell (2026-12-07). Maksym delegated so much to the characters that
-// at stand-up he could not say whether a screen the designer showed him was
-// done — he never saw the work, and he never opened the notebook ("more text
-// doesn't solve it"). So the moment a ticket reaches Code Review, the character
-// who did it makes a CARD: the screens it built (beside the design), what the
-// runner had before and has now, where in the app it shows, and one question
-// about the change. The town puts the card over the whole street and it only
-// goes away once he has answered the question — a wrong answer just shows the
-// right one. PURE: no fs, no Electron; main copies the pictures and keeps the
-// card on the ticket's notebook entry.
+// The author of a finished ticket explains it and writes the quiz in one call.
+export interface LessonQuestion {
+  question: string;
+  options: string[];
+  answer: number;
+  explanation: string;
+}
 
 /** A card as the town keeps it. Picture paths point at the town's own copies. */
 export interface ShowTellCard {
@@ -25,14 +22,13 @@ export interface ShowTellCard {
   design: string | null;
   /** An app ticket with no screenshot says why — shown in red on the card. */
   noPictureBecause: string | null;
-  question: string;
-  /** Exactly three. */
-  options: string[];
-  /** Index of the right option, 0–2. */
-  answer: number;
-  /** Maksym answered the question (epoch ms); null while the card still waits. */
+  goal: string;
+  work: string;
+  questions: LessonQuestion[];
+  picks: number[];
+  /** Epoch ms the lesson was completed, or null while it waits. */
   seenAt: number | null;
-  /** He picked the right answer the first time. */
+  /** Every first answer was right. */
   right: boolean | null;
 }
 
@@ -40,8 +36,11 @@ export interface ShowTellCard {
 export interface CardInput {
   title?: unknown; before?: unknown; after?: unknown; where?: unknown;
   screenshots?: unknown; captions?: unknown; design?: unknown; noPictureBecause?: unknown;
-  question?: unknown; options?: unknown; answer?: unknown;
+  goal?: unknown; work?: unknown; questions?: unknown;
 }
+
+export type NewShowTellCard = Omit<ShowTellCard, "picks" | "seenAt" | "right">;
+export const QUIZ_SIZE = 3;
 
 export const MAX_PICTURES = 3;
 const PICTURE_RE = /\.(png|jpe?g|webp|gif)$/i;
@@ -67,7 +66,7 @@ export function codeSpeak(text: string): string | null {
 /** The card as sent → a clean card (pictures still the character's paths), or
  *  the ONE thing to fix. `appTown`: the town has a test phone, so the work is
  *  an app the character can photograph. */
-export function cardCheck(input: CardInput, appTown: boolean): { ok: true; card: Omit<ShowTellCard, "seenAt" | "right"> } | { ok: false; reason: string } {
+export function cardCheck(input: CardInput, appTown: boolean): { ok: true; card: NewShowTellCard } | { ok: false; reason: string } {
   const title = str(input.title), before = str(input.before), after = str(input.after), where = str(input.where);
   if (title.length < 3 || title.length > 70) return { ok: false, reason: "title must be the feature in plain words, 3–70 characters" };
   for (const [name, v, min, max] of [["before", before, 15, 240], ["after", after, 15, 240], ["where", where, 5, 160]] as const) {
@@ -89,16 +88,32 @@ export function cardCheck(input: CardInput, appTown: boolean): { ok: true; card:
   const noPic = str(input.noPictureBecause) || null;
   if (appTown && !shots.length && (!noPic || noPic.length < 15)) return { ok: false, reason: "this is an app — attach at least one screenshot of the screen as built (from the test phone), or say in noPictureBecause why you truly could not" };
 
-  const question = str(input.question);
-  if (question.length < 10 || question.length > 160) return { ok: false, reason: "question must be 10–160 characters, about what changed for the runner" };
-  const options = (Array.isArray(input.options) ? input.options : []).map(str);
-  if (options.length !== 3 || options.some((o) => !o || o.length > 100)) return { ok: false, reason: "options must be exactly three short answers (each under 100 characters)" };
-  if (new Set(options.map((o) => o.toLowerCase())).size !== 3) return { ok: false, reason: "the three options must differ" };
-  const answer = Number(input.answer);
-  if (!Number.isInteger(answer) || answer < 0 || answer > 2) return { ok: false, reason: "answer must be 0, 1 or 2 — the index of the right option" };
-  for (const [name, v] of [["question", question], ...options.map((o, i) => [`option ${i + 1}`, o] as const)] as const) {
-    const why = codeSpeak(v);
-    if (why) return { ok: false, reason: `"${name}" must be in the runner's words, but ${why}` };
+  const goal = str(input.goal), work = str(input.work);
+  for (const [name, value] of [["goal", goal], ["work", work]] as const) {
+    if (value.length < 20 || value.length > 340) return { ok: false, reason: `${name} must be 20–340 characters` };
+    const why = codeSpeak(value);
+    if (why) return { ok: false, reason: `${name} must be in plain language, but ${why}` };
+  }
+
+  if (!Array.isArray(input.questions) || input.questions.length !== QUIZ_SIZE) {
+    return { ok: false, reason: `write exactly ${QUIZ_SIZE} different questions` };
+  }
+  const questions: LessonQuestion[] = [];
+  for (const [i, raw] of input.questions.entries()) {
+    const q = readQuestion(raw);
+    const name = `question ${i + 1}`;
+    if (!q || q.question.length < 10 || q.question.length > 200 || q.options.some((o) => o.length > 140)) {
+      return { ok: false, reason: `${name} needs a 10–200 character prompt, three different short options and a valid answer index` };
+    }
+    if (q.explanation.length < 15 || q.explanation.length > 280) {
+      return { ok: false, reason: `${name} needs a 15–280 character explanation of why the answer is right` };
+    }
+    const why = [q.question, ...q.options, q.explanation].map(codeSpeak).find(Boolean);
+    if (why) return { ok: false, reason: `${name} must be in plain language, but ${why}` };
+    if (questions.some((previous) => previous.question.toLowerCase() === q.question.toLowerCase())) {
+      return { ok: false, reason: `${name} repeats an earlier question` };
+    }
+    questions.push(q);
   }
 
   return {
@@ -107,28 +122,45 @@ export function cardCheck(input: CardInput, appTown: boolean): { ok: true; card:
       title, before, after, where,
       pictures: shots.map((file, i) => ({ file, caption: (caps[i] || "").slice(0, 80) })),
       design, noPictureBecause: shots.length ? null : noPic,
-      question, options, answer,
+      goal, work, questions,
     },
   };
 }
 
-/** A stored card, however old or broken → a usable card, or null. */
+function readQuestion(raw: unknown): LessonQuestion | null {
+  if (!raw || typeof raw !== "object") return null;
+  const o = raw as Record<string, unknown>;
+  const question = str(o.question);
+  const options = Array.isArray(o.options) ? o.options.map(str) : [];
+  const answer = o.answer;
+  if (!question || options.length !== 3 || options.some((o) => !o) ||
+      new Set(options.map((o) => o.toLowerCase())).size !== 3 ||
+      typeof answer !== "number" || !Number.isInteger(answer) || answer < 0 || answer > 2) return null;
+  return { question, options, answer, explanation: str(o.explanation) };
+}
+
+/** Older cards keep their original question and use their before/after for the tour. */
 export function parseCard(raw: unknown): ShowTellCard | null {
   if (!raw || typeof raw !== "object") return null;
   const o = raw as Record<string, unknown>;
-  const options = Array.isArray(o.options) ? o.options.map(String) : [];
-  const answer = Number(o.answer);
-  if (!o.title || options.length !== 3 || !(answer >= 0 && answer <= 2)) return null;
+  const questions = (Array.isArray(o.questions) ? o.questions.slice(0, QUIZ_SIZE) : [o]).map(readQuestion);
+  if (!o.title || !questions.length || !questions.every((q): q is LessonQuestion => q !== null)) return null;
+  const picks: number[] = [];
+  if (Array.isArray(o.picks)) {
+    for (const pick of o.picks.slice(0, questions.length)) {
+      if (!Number.isInteger(pick) || pick < 0 || pick > 2) break;
+      picks.push(pick);
+    }
+  }
   return {
     title: String(o.title), before: String(o.before || ""), after: String(o.after || ""), where: String(o.where || ""),
     pictures: (Array.isArray(o.pictures) ? o.pictures : []).map((p: any) => ({ file: String(p?.file || ""), caption: String(p?.caption || "") })).filter((p) => p.file),
     design: o.design ? String(o.design) : null,
     noPictureBecause: o.noPictureBecause ? String(o.noPictureBecause) : null,
-    question: String(o.question || ""), options, answer,
+    goal: str(o.goal), work: str(o.work), questions, picks,
     seenAt: o.seenAt ? Number(o.seenAt) || null : null,
     right: typeof o.right === "boolean" ? o.right : null,
   };
 }
 
-/** How the character hears it — the tool's own instructions. */
-export const CARD_HOW = "SHOW AND TELL CARD (same call): Maksym does not read code or notes — this card is put over his whole screen and stays until he answers its question, so it is the ONE moment he learns what you built. Fill: `title` (the feature in plain words), `before` and `after` (what a person using the app had, and has now — the runner's words, no code names, no developer words like endpoint/widget/migration/API), `where` (which screen or moment they meet it), `screenshots` (up to 3 absolute paths to PNG/JPG of the screen AS BUILT, taken on the test phone — e.g. Maestro `takeScreenshot` or `xcrun simctl io <id> screenshot <path>`; for a server-only ticket, the app screen that now shows the change if one exists), `captions` (one short line per screenshot), `design` (absolute path to the Figma frame as a PNG when the ticket has a design — export it with the Figma tools), `noPictureBecause` (only when you truly could not take a screenshot, and why), `question` + three `options` + `answer` (index 0–2): one question a person who looked at this card for 30 seconds can answer — about what changed for the runner, never about code.";
+export const CARD_HOW = `SHOW AND TELL (same call): assume Maksym has never seen the ticket. Write the card in plain Ukrainian. Fill title (what the feature is), goal (who needed what and why the ticket exists, 1–2 sentences), work (what you actually implemented and any important limit, 1–2 sentences), before, after and where (the user's experience and how to find it). Attach screenshots of what you built (up to 3 absolute PNG/JPG paths from the test phone) with captions, the design image when available, or noPictureBecause if you could not take a screenshot. Write exactly ${QUIZ_SIZE} questions that teach different things: why the ticket matters, how the changed behavior works, and how to check it or understand an important case. Each has question, three distinct plausible options, answer (correct index 0–2), and explanation (one or two sentences explaining why). Use only facts from the ticket and completed work, so the card itself teaches enough to answer all three. No code names or private data.`;

@@ -607,6 +607,7 @@ export interface StandupView {
 }
 
 export interface ShowTellView {
+  id: string;
   key: string;
   characterId: CharacterId;
   name: string;
@@ -617,14 +618,23 @@ export interface ShowTellView {
   pictures: { src: string; caption: string }[];
   design: string | null;
   noPictureBecause: string | null;
-  question: string;
-  options: string[];
-  answer: number;
+  goal: string;
+  work: string;
+  questions: { question: string; options: string[]; answer: number; explanation: string }[];
+  picks: number[];
   /** Cards still waiting after this one. */
   more: number;
   /** The Jira site, to open the key ("" when none). */
   site: string;
 }
+
+export type LessonAction =
+  | { type: "pick"; id: string; index: number; picked: number }
+  | { type: "finish"; id: string };
+
+export interface TutorMessage { role: "user" | "assistant"; text: string }
+export interface TutorRequest { id: string; index: number; history: TutorMessage[]; text: string }
+export type TutorReply = { ok: true; text: string } | { ok: false; error: string };
 
 /** Renderer → main. Named intents only — never raw fs/git/SDK calls (AD-4). */
 export type Intent =
@@ -698,8 +708,6 @@ export type Intent =
   | { type: "openPull"; number: number }
   // The Notebook: Maksym ticks a line once it is in his paper notebook.
   | { type: "notebookCopied"; key: string; copied: boolean }
-  // Show and tell: Maksym answered a card's question (index picked) — the card goes.
-  | { type: "showTellAnswered"; key: string; picked: number }
   // The stand-up card: he read it (or asked for it now, any time).
   | { type: "standupSeen" }
   | { type: "standupShow" }
@@ -723,6 +731,8 @@ export const CHANNELS = {
   intent: "town:intent",
   sound: "town:sound",
   toast: "town:toast",
+  lessonAction: "town:lessonAction",
+  lessonTutor: "town:lessonTutor",
   // Real-terminal (node-pty) channels for terminal-mode characters (e.g. squid).
   termOpen: "term:open",     // renderer → main: {id, cols, rows}
   termInput: "term:input",   // renderer → main: {id, data}

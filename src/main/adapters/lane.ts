@@ -18,7 +18,7 @@ import { ensureWorktree, headSha, serveJob, sendBack, switchBranch } from "./git
 import { clearStrayApiKey } from "./claude";
 import { normalizeResetsAt, parseLimitText, fmtClock, isAckOnly, foldFuel, fuelWarnDue, sanitizeStatus, statusAccepted, fallbackNote } from "./guards";
 import { jiraMoveOf, jiraTransitionsOf, reachedReview, sentenceCheck, nudgeText, bubbleText } from "../domain/notebook";
-import { cardCheck, CARD_HOW, type ShowTellCard } from "../domain/showTell";
+import { cardCheck, CARD_HOW, QUIZ_SIZE, type NewShowTellCard } from "../domain/showTell";
 import { askVerdict, AskTally, ASK_ABOUT, ASK_BUDGET_NOTE, ASK_DAILY_LIMIT } from "../domain/askBudget";
 
 // Fewer questions (2026-12-07): ONE tally for every lane of every town in this
@@ -36,7 +36,7 @@ function saveAskTally(): void {
 
 // The Notebook, as the character hears it (2026-11-10). Maksym copies one
 // sentence per finished ticket into a paper notebook so the work stays his.
-const NOTEBOOK_NOTE = " MAKSYM'S NOTEBOOK: the moment you move a ticket to Code Review (the work is done from his side), call the `notebook_line` tool ONCE with that ticket key and ONE sentence in Ukrainian that names the key, says what exactly was done, and what the core technical problem was — he copies it by hand into a paper notebook before stand-up, so plain words, no Markdown, under 280 characters. The same call carries the SHOW AND TELL card (see the tool): the screens you built beside the design, before/after in the runner's words, and one question — it goes over his whole screen until he answers, so take the screenshots on the test phone BEFORE you move the ticket. The town refuses your first attempt to finish while a moved ticket has no line, so write it before your final report.";
+const NOTEBOOK_NOTE = " MAKSYM'S NOTEBOOK: the moment you move a ticket to Code Review (the work is done from his side), call the `notebook_line` tool ONCE with that ticket key and ONE sentence in Ukrainian that names the key, says what exactly was done, and what the core technical problem was — he copies it by hand into a paper notebook before stand-up, so plain words, no Markdown, under 280 characters. The same call carries the SHOW AND TELL card (see the tool): the screens you built beside the design, before/after in the runner's words, a short ticket and work recap, and three questions with explanations — it goes over his whole screen until he completes it, so take the screenshots on the test phone BEFORE you move the ticket. The town refuses your first attempt to finish while a moved ticket has no line, so write it before your final report.";
 import { shouldLand, type Landing, type DeviceSpec } from "../config/townProfile";
 import { setupNote, setupActivity, type LaneSetup, type SetupReport } from "../domain/laneSetup";
 import { runSetup, setupDue, loadReport } from "./laneSetup";
@@ -600,7 +600,7 @@ export interface NotebookSupport {
   pending(key: string, characterId: CharacterId): boolean;
   /** The character's line and card → "new" (kept), "dupe" (the key already had
    *  one), or what is wrong with the card's files (nothing kept). */
-  add(characterId: CharacterId, key: string, sentence: string, card: Omit<ShowTellCard, "seenAt" | "right">): "new" | "dupe" | { error: string };
+  add(characterId: CharacterId, key: string, sentence: string, card: NewShowTellCard): "new" | "dupe" | { error: string };
   /** The Stop hook's question: the refusal text to block THIS finish with, or null to let it end. */
   stopVerdict(characterId: CharacterId, stopHookActive: boolean): string | null;
   /** The ticket's column on Jira right now (null: no token, or Jira did not answer). */
@@ -2435,7 +2435,7 @@ export class LaneManager {
         // it, one per ticket, and refuses one finish when it is owed (Stop hook).
         tool(
           "notebook_line",
-          "Write the ONE line for Maksym's paper notebook about a ticket whose work is done (it reached Code Review), with its show-and-tell card. The line: exactly one sentence IN UKRAINIAN that names the ticket key, says what exactly was done, and what the core technical problem was — he copies it by hand with a pen, so plain words, no Markdown, under 280 characters. " + CARD_HOW + " The card is in plain English. One call per ticket, ever: a second call for the same key is refused. Call it right after moving the ticket to Code Review, before you finish.",
+          "Write the ONE line for Maksym's paper notebook about a ticket whose work is done (it reached Code Review), with its show-and-tell card. The line: exactly one sentence IN UKRAINIAN that names the ticket key, says what exactly was done, and what the core technical problem was — he copies it by hand with a pen, so plain words, no Markdown, under 280 characters. " + CARD_HOW + " One call per ticket, ever: a second call for the same key is refused. Call it right after moving the ticket to Code Review, before you finish.",
           {
             key: z.string().describe("The ticket key, e.g. HIGHCAP-275."),
             sentence: z.string().describe("One Ukrainian sentence: the key · what was done · the core technical problem. Example: 'HIGHCAP-275: додав екран плану з вкладками й кешем на день, головна проблема — сервер віддавав дати без часового поясу, тож день зсувався на годину.'"),
@@ -2447,9 +2447,14 @@ export class LaneManager {
             captions: z.array(z.string()).optional().describe("Card: one short caption per screenshot, same order."),
             design: z.string().optional().describe("Card: absolute path to the Figma design frame as a PNG, when the ticket has a design."),
             noPictureBecause: z.string().optional().describe("Card: only when no screenshot could be taken — why."),
-            question: z.string().describe("Card: one question about what changed for the runner, answerable after 30 seconds with this card."),
-            options: z.array(z.string()).describe("Card: exactly three short answers."),
-            answer: z.number().describe("Card: index (0, 1 or 2) of the right option."),
+            goal: z.string().describe("Tour: who needed what and why the ticket exists."),
+            work: z.string().describe("Tour: what you actually finished and any important limit."),
+            questions: z.array(z.object({
+              question: z.string(),
+              options: z.array(z.string()).length(3),
+              answer: z.number().int().min(0).max(2),
+              explanation: z.string(),
+            })).length(QUIZ_SIZE).describe("Three different questions with an explanation of each correct answer."),
           },
           async (args) => {
             if (!this.notebook) return { content: [{ type: "text", text: "This town keeps no notebook. Carry on." }] };

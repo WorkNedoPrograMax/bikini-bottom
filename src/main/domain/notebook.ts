@@ -199,12 +199,24 @@ export function waitingCards(state: NotebookState): NotebookEntry[] {
   return state.entries.filter((e) => e.card && e.card.seenAt == null).sort((a, b) => a.at - b.at);
 }
 
-/** He answered a card's question: it is seen (first answer counts for `right`). */
-export function markCardSeen(state: NotebookState, key: string, picked: number, at: number): NotebookState {
-  return {
-    entries: state.entries.map((e) => (e.key === key && e.card && e.card.seenAt == null ? { ...e, card: { ...e.card, seenAt: at, right: picked === e.card.answer } } : e)),
-    pending: state.pending,
-  };
+/** Accept the next answer once. Stale clicks and skipped questions cannot advance a lesson. */
+export function pickCardAnswer(state: NotebookState, key: string, index: number, picked: number): NotebookState {
+  const entry = waitingCards(state)[0];
+  const card = entry?.card;
+  if (entry?.key !== key || !card || index !== card.picks.length || index >= card.questions.length ||
+      !Number.isInteger(picked) || picked < 0 || picked > 2) return state;
+  return updateCard(state, entry, { ...card, picks: [...card.picks, picked] });
+}
+
+export function finishCard(state: NotebookState, key: string, at: number): NotebookState {
+  const entry = waitingCards(state)[0];
+  const card = entry?.card;
+  if (entry?.key !== key || !card || card.picks.length !== card.questions.length) return state;
+  return updateCard(state, entry, { ...card, seenAt: at, right: card.questions.every((q, i) => q.answer === card.picks[i]) });
+}
+
+function updateCard(state: NotebookState, entry: NotebookEntry, card: ShowTellCard): NotebookState {
+  return { ...state, entries: state.entries.map((e) => e === entry ? { ...e, card } : e) };
 }
 
 /** What the Stop hook tells the CLI. A pending key of THIS character with no
@@ -227,7 +239,7 @@ export function nudgeText(keys: string | string[]): string {
   const ks = Array.isArray(keys) ? keys : [keys];
   const list = ks.join(", ");
   const one = ks.length === 1;
-  return `Maksym's notebook: ${list} ${one ? "reached Code Review this job and has" : "have"} no notebook line yet. Before you finish, call the \`notebook_line\` tool once PER TICKET (${one ? `key "${ks[0]}"` : `keys ${list}`}) with ONE sentence in Ukrainian that names the key, says what exactly was done, and what the core technical problem was (he copies it by hand into a paper notebook, so one plain sentence, no Markdown, under ${SENTENCE_MAX} characters) AND the show-and-tell card fields (title, before, after, where, screenshots, design, question, three options, answer) — the card goes over his whole screen, so take the screenshots first. Then finish as usual.`;
+  return `Maksym's notebook: ${list} ${one ? "reached Code Review this job and has" : "have"} no notebook line yet. Before you finish, call the \`notebook_line\` tool once PER TICKET (${one ? `key "${ks[0]}"` : `keys ${list}`}) with ONE sentence in Ukrainian that names the key, says what exactly was done, and what the core technical problem was (he copies it by hand into a paper notebook, so one plain sentence, no Markdown, under ${SENTENCE_MAX} characters) AND the show-and-tell card fields (title, goal, work, before, after, where, screenshots, design, and the three questions with explanations) — the card goes over his whole screen, so take the screenshots first. Then finish as usual.`;
 }
 
 /** The line as the character's chat shows it. */
@@ -314,5 +326,5 @@ export function catchUpBrief(o: { tickets: MovedTicket[]; recalls: Recall[]; sit
   const recalls = o.recalls.length
     ? "\n\nWHAT THE CHARACTER WHO DID IT SAID WHEN FINISHING (from the town's own records — the best context you have, use it first):\n" + o.recalls.map((r) => `- ${r.key} · ${r.name}, order "${r.title}": ${r.said}`).join("\n")
     : "\n\n(The town found no finished conversation naming these tickets — build the context from Jira and GitHub.)";
-  return `Catch-up for Maksym's paper notebook. These tickets of his moved forward on Jira between ${day(o.from)} and ${day(o.to)} and have no notebook line yet:\n${lines}${recalls}\n\nFor EACH ticket: read it on Jira (${o.site}/browse/<key> — the Atlassian MCP tools: the issue, its comments), find its pull request (${o.repos.length ? `\`gh pr list --state all --search "<key>" --repo ${o.repos.join(" / ")}\`` : "`gh pr list --state all --search \"<key>\"`"}; read the PR body and skim the diff), then call the \`notebook_line\` tool with that key and ONE sentence in Ukrainian that names the key, says what exactly was done, and what the core technical problem was. He copies each sentence by hand into a paper notebook, so: one plain sentence, no Markdown, under ${SENTENCE_MAX} characters, concrete (what changed for the user or the code, and the real hard part — not "fixed a bug"). Each call also carries the show-and-tell card (title, before, after, where, question, three options, answer — see the tool); for these older tickets screenshots are optional: attach a PR's screenshots if it has them, else fill noPictureBecause with "catch-up of an older ticket". One call per ticket; a ticket that already has a line is refused, skip it.\n\nRules: change no code, open no PR, move no ticket, post no comment — this is reading and writing lines only. When every line is written, finish with a short plain report: which lines you wrote and anything you could not find.`;
+  return `Catch-up for Maksym's paper notebook. These tickets of his moved forward on Jira between ${day(o.from)} and ${day(o.to)} and have no notebook line yet:\n${lines}${recalls}\n\nFor EACH ticket: read it on Jira (${o.site}/browse/<key> — the Atlassian MCP tools: the issue, its comments), find its pull request (${o.repos.length ? `\`gh pr list --state all --search "<key>" --repo ${o.repos.join(" / ")}\`` : "`gh pr list --state all --search \"<key>\"`"}; read the PR body and skim the diff), then call the \`notebook_line\` tool with that key and ONE sentence in Ukrainian that names the key, says what exactly was done, and what the core technical problem was. He copies each sentence by hand into a paper notebook, so: one plain sentence, no Markdown, under ${SENTENCE_MAX} characters, concrete (what changed for the user or the code, and the real hard part — not "fixed a bug"). Each call also carries the show-and-tell card (title, goal, work, before, after, where, and the three questions with explanations — see the tool); for these older tickets screenshots are optional: attach a PR's screenshots if it has them, else fill noPictureBecause with "catch-up of an older ticket". One call per ticket; a ticket that already has a line is refused, skip it.\n\nRules: change no code, open no PR, move no ticket, post no comment — this is reading and writing lines only. When every line is written, finish with a short plain report: which lines you wrote and anything you could not find.`;
 }
